@@ -6,6 +6,17 @@ import { AppError } from "../middleware/errorHandler";
 import { createDeliverableSchema } from "../lib/schemas";
 import { isListed } from "../lib/access";
 import { getArbitratorPanel } from "../lib/arbitratorPanel";
+import {
+  attachDeliverableAndSubmit,
+  createChangeRequestSchema,
+  listMilestoneChangeRequests,
+  requestMilestoneChanges,
+  resubmitMilestoneSchema,
+  resubmitMilestoneWork,
+  submitMilestoneSchema,
+  submitMilestoneWork,
+  type DeliverablePayload,
+} from "../lib/milestoneLifecycle";
 
 export const milestonesRouter = Router();
 
@@ -16,53 +27,100 @@ milestonesRouter.post(
   validate(createDeliverableSchema),
   async (req, res, next) => {
     try {
-      const milestone = await prisma.milestone.findUnique({
-        where: { id: req.params.id },
-        include: { job: { include: { freelancer: true, client: true } } },
-      });
-      if (!milestone) throw new AppError(404, "Milestone not found");
-
-      if (milestone.job.freelancer?.stellarAddress !== res.locals.stellarAddress) {
-        throw new AppError(403, "Only the assigned freelancer can attach deliverables to this milestone");
-      }
-
-      if (milestone.status === "RELEASED") {
-        throw new AppError(400, "Cannot attach deliverables to an already released milestone");
-      }
-
-      const user = await prisma.user.upsert({
-        where: { stellarAddress: res.locals.stellarAddress },
-        create: { stellarAddress: res.locals.stellarAddress },
-        update: {},
+      const { deliverable, milestone } = await attachDeliverableAndSubmit({
+        target: { kind: "byId", milestoneId: req.params.id },
+        callerAddress: res.locals.stellarAddress,
+        payload: req.body as DeliverablePayload,
       });
 
-      const { fileName, fileUrl, fileSize, fileType, description } = req.body as {
-        fileName: string;
-        fileUrl: string;
-        fileSize?: number;
-        fileType?: string;
-        description?: string;
-      };
-
-      const deliverable = await prisma.deliverable.create({
-        data: {
-          milestoneId: milestone.id,
-          fileName,
-          fileUrl,
-          fileSize,
-          fileType,
-          description,
-          uploadedById: user.id,
-        },
-        include: { uploadedBy: true },
-      });
-
-      res.status(201).json(deliverable);
+      res.status(201).json({ ...deliverable, milestone });
     } catch (err) {
       next(err);
     }
   },
 );
+
+// POST /api/milestones/:id/submit
+milestonesRouter.post(
+  "/:id/submit",
+  requireAuth,
+  validate(submitMilestoneSchema),
+  async (req, res, next) => {
+    try {
+      const { submitTxHash, note } = req.body as { submitTxHash?: string; note?: string };
+      const milestone = await submitMilestoneWork({
+        target: { kind: "byId", milestoneId: req.params.id },
+        callerAddress: res.locals.stellarAddress,
+        submitTxHash,
+        note,
+      });
+      res.json(milestone);
+    } catch (err) {
+      next(err);
+    }
+  },
+);
+
+// POST /api/milestones/:id/change-requests
+milestonesRouter.post(
+  "/:id/change-requests",
+  requireAuth,
+  validate(createChangeRequestSchema),
+  async (req, res, next) => {
+    try {
+      const { reason, deliverableId } = req.body as { reason: string; deliverableId?: string };
+      const result = await requestMilestoneChanges({
+        target: { kind: "byId", milestoneId: req.params.id },
+        callerAddress: res.locals.stellarAddress,
+        reason,
+        deliverableId,
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      next(err);
+    }
+  },
+);
+
+// POST /api/milestones/:id/resubmit
+milestonesRouter.post(
+  "/:id/resubmit",
+  requireAuth,
+  validate(resubmitMilestoneSchema),
+  async (req, res, next) => {
+    try {
+      const { note, deliverableId, deliverable } = req.body as {
+        note?: string;
+        deliverableId?: string;
+        deliverable?: DeliverablePayload;
+      };
+      const result = await resubmitMilestoneWork({
+        target: { kind: "byId", milestoneId: req.params.id },
+        callerAddress: res.locals.stellarAddress,
+        note,
+        deliverableId,
+        deliverable,
+      });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  },
+);
+
+// GET /api/milestones/:id/change-requests
+milestonesRouter.get("/:id/change-requests", requireAuth, async (req, res, next) => {
+  try {
+    const items = await listMilestoneChangeRequests({
+      target: { kind: "byId", milestoneId: req.params.id },
+      callerAddress: res.locals.stellarAddress,
+      arbitratorPanel: await getArbitratorPanel(),
+    });
+    res.json(items);
+  } catch (err) {
+    next(err);
+  }
+});
 
 // GET /api/milestones/:id/deliverables
 milestonesRouter.get("/:id/deliverables", requireAuth, async (req, res, next) => {

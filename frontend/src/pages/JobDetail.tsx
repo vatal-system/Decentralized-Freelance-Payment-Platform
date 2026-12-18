@@ -66,6 +66,9 @@ import {
   fetchJob,
   linkDisputeId,
   requestDisputeResolve,
+  requestMilestoneChanges,
+  resubmitMilestone,
+  submitMilestone,
   submitRating as recordRating,
   uploadJobMilestoneDeliverable,
   type DeliverableApi,
@@ -266,6 +269,12 @@ export default function JobDetail() {
   const [offChainJobId, setOffChainJobId] = useState<string | null>(null);
   const [deliverables, setDeliverables] = useState<Record<number, DeliverableApi[]>>({});
   const [attachingMilestoneIndex, setAttachingMilestoneIndex] = useState<number | null>(null);
+  const [changeRequestIndex, setChangeRequestIndex] = useState<number | null>(null);
+  const [changeRequestReason, setChangeRequestReason] = useState("");
+  const [resubmitIndex, setResubmitIndex] = useState<number | null>(null);
+  const [resubmitNote, setResubmitNote] = useState("");
+  const [milestoneActionBusy, setMilestoneActionBusy] = useState(false);
+  const [milestoneActionError, setMilestoneActionError] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [deliverableDesc, setDeliverableDesc] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -1027,6 +1036,67 @@ export default function JobDetail() {
     setSelectedFile(file);
   }
 
+  async function handleSubmitMilestone(milestoneId: string) {
+    if (!publicKey) return;
+    setMilestoneActionError(null);
+    setMilestoneActionBusy(true);
+    try {
+      const token = await authenticate(publicKey, signMessage);
+      await submitMilestone(milestoneId, token);
+      if (offChainJob?.id) await loadJobDeliverables(offChainJob.id);
+    } catch (err) {
+      setMilestoneActionError(
+        err instanceof Error ? err.message : "Failed to submit milestone",
+      );
+    } finally {
+      setMilestoneActionBusy(false);
+    }
+  }
+
+  async function handleRequestChanges(e: React.FormEvent, milestoneId: string) {
+    e.preventDefault();
+    if (!publicKey || !changeRequestReason.trim()) return;
+    setMilestoneActionError(null);
+    setMilestoneActionBusy(true);
+    try {
+      const token = await authenticate(publicKey, signMessage);
+      await requestMilestoneChanges(milestoneId, token, {
+        reason: changeRequestReason.trim(),
+      });
+      setChangeRequestIndex(null);
+      setChangeRequestReason("");
+      if (offChainJob?.id) await loadJobDeliverables(offChainJob.id);
+    } catch (err) {
+      setMilestoneActionError(
+        err instanceof Error ? err.message : "Failed to request changes",
+      );
+    } finally {
+      setMilestoneActionBusy(false);
+    }
+  }
+
+  async function handleResubmitMilestone(e: React.FormEvent, milestoneId: string) {
+    e.preventDefault();
+    if (!publicKey) return;
+    setMilestoneActionError(null);
+    setMilestoneActionBusy(true);
+    try {
+      const token = await authenticate(publicKey, signMessage);
+      await resubmitMilestone(milestoneId, token, {
+        note: resubmitNote.trim() || undefined,
+      });
+      setResubmitIndex(null);
+      setResubmitNote("");
+      if (offChainJob?.id) await loadJobDeliverables(offChainJob.id);
+    } catch (err) {
+      setMilestoneActionError(
+        err instanceof Error ? err.message : "Failed to resubmit milestone",
+      );
+    } finally {
+      setMilestoneActionBusy(false);
+    }
+  }
+
   async function handleUploadDeliverable(e: React.FormEvent, milestoneIndex: number) {
     e.preventDefault();
     if (!selectedFile || !publicKey) return;
@@ -1552,6 +1622,160 @@ export default function JobDetail() {
                     </ul>
                   )}
 
+                  {(() => {
+                    const offChainMilestone = offChainJob?.milestones?.find(
+                      (om) => om.index === i,
+                    );
+                    if (!offChainMilestone) return null;
+                    const reviewStatus = offChainMilestone.status;
+                    return (
+                      <div style={{ marginTop: "0.35rem", fontSize: "0.85rem" }}>
+                        {reviewStatus === "SUBMITTED" && (
+                          <span className="badge badge-funded">
+                            Awaiting Review
+                            {offChainMilestone.submittedAt
+                              ? ` · submitted ${formatDateTime(offChainMilestone.submittedAt)}`
+                              : ""}
+                          </span>
+                        )}
+                        {reviewStatus === "REVISION_REQUESTED" && (
+                          <span className="badge badge-disputed">
+                            Revision Requested
+                            {offChainMilestone.revisionRequestedAt
+                              ? ` · ${formatDateTime(offChainMilestone.revisionRequestedAt)}`
+                              : ""}
+                          </span>
+                        )}
+                        {offChainMilestone.changeRequests &&
+                          offChainMilestone.changeRequests.length > 0 && (
+                            <ul
+                              style={{
+                                margin: "0.35rem 0 0",
+                                paddingLeft: "1.25rem",
+                              }}
+                            >
+                              {offChainMilestone.changeRequests.map((cr) => (
+                                <li key={cr.id}>
+                                  <strong>[{cr.status}]</strong> {cr.reason}
+                                  {cr.resubmissionNote
+                                    ? ` — Resubmission: ${cr.resubmissionNote}`
+                                    : ""}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        {milestoneActionError && (
+                          <p role="alert" className="alert alert-error">
+                            {milestoneActionError}
+                          </p>
+                        )}
+                        {isClient &&
+                          isActive &&
+                          !isSettled &&
+                          offChainMilestone.id &&
+                          reviewStatus === "SUBMITTED" && (
+                            <div style={{ marginTop: "0.35rem" }}>
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                disabled={milestoneActionBusy}
+                                onClick={() => {
+                                  setChangeRequestIndex(changeRequestIndex === i ? null : i);
+                                  setMilestoneActionError(null);
+                                }}
+                              >
+                                {changeRequestIndex === i ? "Cancel Request" : "Request Changes"}
+                              </button>
+                              {changeRequestIndex === i && (
+                                <form
+                                  onSubmit={(e) =>
+                                    void handleRequestChanges(e, offChainMilestone.id!)
+                                  }
+                                  style={{ marginTop: "0.35rem" }}
+                                >
+                                  <textarea
+                                    aria-label="Requested changes"
+                                    rows={2}
+                                    value={changeRequestReason}
+                                    onChange={(e) => setChangeRequestReason(e.target.value)}
+                                    placeholder="Describe the changes needed..."
+                                    required
+                                    style={{ width: "100%" }}
+                                  />
+                                  <button
+                                    type="submit"
+                                    className="btn-primary"
+                                    disabled={milestoneActionBusy || !changeRequestReason.trim()}
+                                  >
+                                    Submit Change Request
+                                  </button>
+                                </form>
+                              )}
+                            </div>
+                          )}
+                        {isFreelancer &&
+                          isActive &&
+                          !isSettled &&
+                          offChainMilestone.id &&
+                          reviewStatus === "PENDING" && (
+                            <div style={{ marginTop: "0.35rem" }}>
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                disabled={milestoneActionBusy}
+                                onClick={() => void handleSubmitMilestone(offChainMilestone.id!)}
+                              >
+                                Submit for Review
+                              </button>
+                            </div>
+                          )}
+                        {isFreelancer &&
+                          isActive &&
+                          !isSettled &&
+                          offChainMilestone.id &&
+                          reviewStatus === "REVISION_REQUESTED" && (
+                            <div style={{ marginTop: "0.35rem" }}>
+                              <button
+                                type="button"
+                                className="btn-primary"
+                                disabled={milestoneActionBusy}
+                                onClick={() => {
+                                  setResubmitIndex(resubmitIndex === i ? null : i);
+                                  setMilestoneActionError(null);
+                                }}
+                              >
+                                {resubmitIndex === i ? "Cancel Resubmit" : "Resubmit Revision"}
+                              </button>
+                              {resubmitIndex === i && (
+                                <form
+                                  onSubmit={(e) =>
+                                    void handleResubmitMilestone(e, offChainMilestone.id!)
+                                  }
+                                  style={{ marginTop: "0.35rem" }}
+                                >
+                                  <textarea
+                                    aria-label="Resubmission note"
+                                    rows={2}
+                                    value={resubmitNote}
+                                    onChange={(e) => setResubmitNote(e.target.value)}
+                                    placeholder="Summarize the revisions made..."
+                                    style={{ width: "100%" }}
+                                  />
+                                  <button
+                                    type="submit"
+                                    className="btn-primary"
+                                    disabled={milestoneActionBusy}
+                                  >
+                                    Confirm Resubmission
+                                  </button>
+                                </form>
+                              )}
+                            </div>
+                          )}
+                      </div>
+                    );
+                  })()}
+
                   {isFreelancer && isActive && !isSettled && (
                     <div style={{ marginTop: "0.5rem" }}>
                       <button
@@ -1963,6 +2187,47 @@ export default function JobDetail() {
                                     {count} recorded approval
                                     {count === 1 ? "" : "s"} for the active panel.
                                   </p>
+                                )}
+
+                                {disputeSummary?.resolution && (
+                                  <div
+                                    className="resolution-decision-card"
+                                    style={{
+                                      marginTop: "0.5rem",
+                                      padding: "0.75rem",
+                                      border: "1px solid var(--border)",
+                                      borderRadius: "var(--radius)",
+                                    }}
+                                  >
+                                    <h5>Immutable Resolution Decision</h5>
+                                    <p>
+                                      Client share:{" "}
+                                      <strong>
+                                        {disputeSummary.resolution.clientShare} {symbol}
+                                      </strong>{" "}
+                                      ({disputeSummary.resolution.clientShareBase} base units) ·
+                                      Freelancer share:{" "}
+                                      <strong>
+                                        {disputeSummary.resolution.freelancerShare} {symbol}
+                                      </strong>{" "}
+                                      ({disputeSummary.resolution.freelancerShareBase} base units)
+                                    </p>
+                                    {disputeSummary.resolution.rationale && (
+                                      <p>
+                                        <strong>Rationale:</strong>{" "}
+                                        {disputeSummary.resolution.rationale}
+                                      </p>
+                                    )}
+                                    <p className="muted" style={{ fontSize: "0.85rem" }}>
+                                      Resolved {formatDateTime(disputeSummary.resolution.resolvedAt)}
+                                      {disputeSummary.resolution.txHash
+                                        ? ` · tx ${disputeSummary.resolution.txHash.slice(0, 12)}…`
+                                        : ""}
+                                      {disputeSummary.resolution.evidenceSnapshot
+                                        ? ` · ${disputeSummary.resolution.evidenceSnapshot.length} evidence item(s) snapshotted`
+                                        : ""}
+                                    </p>
+                                  </div>
                                 )}
 
                                 {approvalsData && approvalsData.approvals.length > 0 && (

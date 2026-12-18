@@ -45,6 +45,17 @@ import { isSkillTag, SKILL_TAGS, SKILL_TAG_SLUGS } from "../lib/tags";
 import { isListed, parseList } from "../lib/access";
 import { sanitizedTextSchema } from "../lib/sanitizeSchema";
 import { getArbitratorPanel } from "../lib/arbitratorPanel";
+import {
+  attachDeliverableAndSubmit,
+  createChangeRequestSchema,
+  listMilestoneChangeRequests,
+  requestMilestoneChanges,
+  resubmitMilestoneSchema,
+  resubmitMilestoneWork,
+  submitMilestoneSchema,
+  submitMilestoneWork,
+  type DeliverablePayload,
+} from "../lib/milestoneLifecycle";
 import { notifyProposalSubmitted, notifyJobAssigned } from "../lib/notifications";
 
 export const jobsRouter = Router();
@@ -353,6 +364,9 @@ jobsRouter.get("/:id", optionalAuth, async (req, res, next) => {
               include: { uploadedBy: true },
               orderBy: { createdAt: "desc" },
             },
+            changeRequests: {
+              orderBy: { createdAt: "desc" },
+            },
           },
           orderBy: { index: "asc" },
         },
@@ -360,7 +374,11 @@ jobsRouter.get("/:id", optionalAuth, async (req, res, next) => {
         freelancer: true,
         // PENDING rows are intents whose transaction was built but not confirmed;
         // they must not appear on a job either (#32).
-        disputes: { where: { onChainId: { not: null } }, orderBy: { createdAt: "asc" } },
+        disputes: {
+          where: { onChainId: { not: null } },
+          include: { resolution: true },
+          orderBy: { createdAt: "asc" },
+        },
         ratings: true,
         proposals: { include: { freelancer: true }, orderBy: { createdAt: "desc" } },
       },
@@ -610,58 +628,108 @@ jobsRouter.post(
       const milestoneIndex = parseInt(req.params.index, 10);
       if (isNaN(milestoneIndex)) throw new AppError(400, "Invalid milestone index");
 
-      const job = await prisma.job.findUnique({
-        where: { id: req.params.jobId },
-        include: { freelancer: true },
-      });
-      if (!job) throw new AppError(404, "Job not found");
-
-      if (job.freelancer?.stellarAddress !== res.locals.stellarAddress) {
-        throw new AppError(403, "Only the assigned freelancer can attach deliverables to this milestone");
-      }
-
-      const milestone = await prisma.milestone.findFirst({
-        where: { jobId: job.id, index: milestoneIndex },
-      });
-      if (!milestone) throw new AppError(404, "Milestone not found");
-
-      if (milestone.status === "RELEASED") {
-        throw new AppError(400, "Cannot attach deliverables to an already released milestone");
-      }
-
-      const user = await prisma.user.upsert({
-        where: { stellarAddress: res.locals.stellarAddress },
-        create: { stellarAddress: res.locals.stellarAddress },
-        update: {},
+      const { deliverable, milestone } = await attachDeliverableAndSubmit({
+        target: { kind: "byJobIndex", jobId: req.params.jobId, index: milestoneIndex },
+        callerAddress: res.locals.stellarAddress,
+        payload: req.body as DeliverablePayload,
       });
 
-      const { fileName, fileUrl, fileSize, fileType, description } = req.body as {
-        fileName: string;
-        fileUrl: string;
-        fileSize?: number;
-        fileType?: string;
-        description?: string;
-      };
-
-      const deliverable = await prisma.deliverable.create({
-        data: {
-          milestoneId: milestone.id,
-          fileName,
-          fileUrl,
-          fileSize,
-          fileType,
-          description,
-          uploadedById: user.id,
-        },
-        include: { uploadedBy: true },
-      });
-
-      res.status(201).json(deliverable);
+      res.status(201).json({ ...deliverable, milestone });
     } catch (err) {
       next(err);
     }
   },
 );
+
+// POST /api/jobs/:jobId/milestones/:index/submit
+jobsRouter.post(
+  "/:jobId/milestones/:index/submit",
+  requireAuth,
+  validate(submitMilestoneSchema),
+  async (req, res, next) => {
+    try {
+      const milestoneIndex = parseInt(req.params.index, 10);
+      if (isNaN(milestoneIndex)) throw new AppError(400, "Invalid milestone index");
+      const { submitTxHash, note } = req.body as { submitTxHash?: string; note?: string };
+      const milestone = await submitMilestoneWork({
+        target: { kind: "byJobIndex", jobId: req.params.jobId, index: milestoneIndex },
+        callerAddress: res.locals.stellarAddress,
+        submitTxHash,
+        note,
+      });
+      res.json(milestone);
+    } catch (err) {
+      next(err);
+    }
+  },
+);
+
+// POST /api/jobs/:jobId/milestones/:index/change-requests
+jobsRouter.post(
+  "/:jobId/milestones/:index/change-requests",
+  requireAuth,
+  validate(createChangeRequestSchema),
+  async (req, res, next) => {
+    try {
+      const milestoneIndex = parseInt(req.params.index, 10);
+      if (isNaN(milestoneIndex)) throw new AppError(400, "Invalid milestone index");
+      const { reason, deliverableId } = req.body as { reason: string; deliverableId?: string };
+      const result = await requestMilestoneChanges({
+        target: { kind: "byJobIndex", jobId: req.params.jobId, index: milestoneIndex },
+        callerAddress: res.locals.stellarAddress,
+        reason,
+        deliverableId,
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      next(err);
+    }
+  },
+);
+
+// POST /api/jobs/:jobId/milestones/:index/resubmit
+jobsRouter.post(
+  "/:jobId/milestones/:index/resubmit",
+  requireAuth,
+  validate(resubmitMilestoneSchema),
+  async (req, res, next) => {
+    try {
+      const milestoneIndex = parseInt(req.params.index, 10);
+      if (isNaN(milestoneIndex)) throw new AppError(400, "Invalid milestone index");
+      const { note, deliverableId, deliverable } = req.body as {
+        note?: string;
+        deliverableId?: string;
+        deliverable?: DeliverablePayload;
+      };
+      const result = await resubmitMilestoneWork({
+        target: { kind: "byJobIndex", jobId: req.params.jobId, index: milestoneIndex },
+        callerAddress: res.locals.stellarAddress,
+        note,
+        deliverableId,
+        deliverable,
+      });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  },
+);
+
+// GET /api/jobs/:jobId/milestones/:index/change-requests
+jobsRouter.get("/:jobId/milestones/:index/change-requests", requireAuth, async (req, res, next) => {
+  try {
+    const milestoneIndex = parseInt(req.params.index, 10);
+    if (isNaN(milestoneIndex)) throw new AppError(400, "Invalid milestone index");
+    const items = await listMilestoneChangeRequests({
+      target: { kind: "byJobIndex", jobId: req.params.jobId, index: milestoneIndex },
+      callerAddress: res.locals.stellarAddress,
+      arbitratorPanel: await getArbitratorPanel(),
+    });
+    res.json(items);
+  } catch (err) {
+    next(err);
+  }
+});
 
 // GET /api/jobs/:jobId/milestones/:index/deliverables
 //
