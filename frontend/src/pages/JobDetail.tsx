@@ -71,6 +71,7 @@ import {
   submitMilestone,
   submitRating as recordRating,
   uploadJobMilestoneDeliverable,
+  replaceJobMilestoneDeliverable,
   type DeliverableApi,
   type DisputeApprovalsApi,
   type DisputeEconomicsApi,
@@ -269,12 +270,11 @@ export default function JobDetail() {
   const [offChainJobId, setOffChainJobId] = useState<string | null>(null);
   const [deliverables, setDeliverables] = useState<Record<number, DeliverableApi[]>>({});
   const [attachingMilestoneIndex, setAttachingMilestoneIndex] = useState<number | null>(null);
-  const [changeRequestIndex, setChangeRequestIndex] = useState<number | null>(null);
-  const [changeRequestReason, setChangeRequestReason] = useState("");
-  const [resubmitIndex, setResubmitIndex] = useState<number | null>(null);
-  const [resubmitNote, setResubmitNote] = useState("");
-  const [milestoneActionBusy, setMilestoneActionBusy] = useState(false);
-  const [milestoneActionError, setMilestoneActionError] = useState<string | null>(null);
+  const [replacingDeliverable, setReplacingDeliverable] = useState<{
+    id: string;
+    version: number;
+    fileName: string;
+  } | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [deliverableDesc, setDeliverableDesc] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -1142,31 +1142,59 @@ export default function JobDetail() {
 
       const token = await authenticate(publicKey, signMessage);
       if (controller.signal.aborted) return;
-      const newDeliv = await uploadJobMilestoneDeliverable(
-        targetJobId,
-        milestoneIndex,
-        {
-          fileName: file.name,
-          fileUrl,
-          fileSize: file.size,
-          fileType: file.type,
-          description: description || undefined,
-        },
-        token,
-        { signal: controller.signal },
-      );
+      const newDeliv = replacingDeliverable
+        ? await replaceJobMilestoneDeliverable(
+            targetJobId,
+            milestoneIndex,
+            replacingDeliverable.id,
+            {
+              fileName: file.name,
+              fileUrl,
+              fileSize: file.size,
+              fileType: file.type,
+              description: description || undefined,
+              expectedVersion: replacingDeliverable.version,
+            },
+            token,
+            { signal: controller.signal },
+          )
+        : await uploadJobMilestoneDeliverable(
+            targetJobId,
+            milestoneIndex,
+            {
+              fileName: file.name,
+              fileUrl,
+              fileSize: file.size,
+              fileType: file.type,
+              description: description || undefined,
+            },
+            token,
+            { signal: controller.signal },
+          );
       if (controller.signal.aborted) return;
 
       setDeliverables((prev) => ({
         ...prev,
-        [milestoneIndex]: [newDeliv, ...(prev[milestoneIndex] || [])],
+        [milestoneIndex]: [
+          newDeliv,
+          ...(prev[milestoneIndex] || []).map((item) =>
+            replacingDeliverable && item.id === replacingDeliverable.id
+              ? { ...item, status: "SUPERSEDED" as const }
+              : item,
+          ),
+        ],
       }));
       // Re-read the off-chain job so the list reflects the server's persisted
       // deliverables rather than relying on a manual page reload (#451).
       await loadJobDeliverables(targetJobId);
       if (controller.signal.aborted) return;
 
-      setUploadSuccess("Deliverable attached successfully!");
+      setUploadSuccess(
+        replacingDeliverable
+          ? `Replaced v${replacingDeliverable.version} with v${newDeliv.version ?? replacingDeliverable.version + 1}!`
+          : "Deliverable attached successfully!",
+      );
+      setReplacingDeliverable(null);
       setSelectedFile(null);
       setDeliverableDesc("");
       setUploadProgress(null);
@@ -1583,7 +1611,31 @@ export default function JobDetail() {
                     </form>
                   )}
 
-                {/* Deliverables for this milestone (issue #65). */}
+                {/* Deliverables for this milestone (issue #65, #521, #523). */}
+                {(() => {
+                  const milestoneDeadlinePassed =
+                    m.deadline > 0n && BigInt(now) >= m.deadline;
+                  const jobExpired = Boolean(
+                    offChainJob?.expiresAt &&
+                      now * 1000 >= new Date(offChainJob.expiresAt).getTime(),
+                  );
+                  const canUploadDeliverable =
+                    isFreelancer &&
+                    isActive &&
+                    !isSettled &&
+                    !milestoneDeadlinePassed &&
+                    !jobExpired;
+                  const uploadBlockedReason = isSettled
+                    ? "Deliverable uploads are closed because this milestone is settled."
+                    : !isActive
+                      ? "Deliverable uploads are only available while the job is active."
+                      : jobExpired
+                        ? "Deliverable uploads are closed because the job has expired."
+                        : milestoneDeadlinePassed
+                          ? "Deliverable uploads are closed because the milestone deadline has passed."
+                          : null;
+
+                  return (
                 <div
                   style={{
                     marginTop: "0.5rem",
@@ -1605,184 +1657,83 @@ export default function JobDetail() {
                         fontSize: "0.9rem",
                       }}
                     >
-                      {deliverables[i].map((d) => (
-                        <li key={d.id}>
-                          <a
-                            href={d.fileUrl}
-                            download={d.fileName}
-                            target="_blank"
-                            rel="noopener noreferrer"
+                      {deliverables[i].map((d) => {
+                        const isSuperseded = d.status === "SUPERSEDED";
+                        return (
+                          <li
+                            key={d.id}
+                            style={isSuperseded ? { opacity: 0.7 } : undefined}
                           >
-                            {d.fileName}
-                          </a>
-                          {d.fileSize ? ` (${(d.fileSize / 1024).toFixed(1)} KB)` : ""}
-                          {d.description ? ` — ${d.description}` : ""}
-                        </li>
-                      ))}
+                            <span style={{ fontWeight: 600, marginRight: "0.35rem" }}>
+                              v{d.version ?? 1}
+                            </span>
+                            <span
+                              style={{
+                                fontSize: "0.75rem",
+                                padding: "0.1rem 0.35rem",
+                                borderRadius: "var(--radius)",
+                                border: "1px solid var(--border)",
+                                marginRight: "0.4rem",
+                              }}
+                            >
+                              {isSuperseded ? "Superseded" : "Current"}
+                            </span>
+                            <a
+                              href={d.fileUrl}
+                              download={d.fileName}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              {d.fileName}
+                            </a>
+                            {d.fileSize ? ` (${(d.fileSize / 1024).toFixed(1)} KB)` : ""}
+                            {d.description ? ` — ${d.description}` : ""}
+                            {d.replaces && (
+                              <span className="muted" style={{ marginLeft: "0.35rem" }}>
+                                (replaces v{d.replaces.version})
+                              </span>
+                            )}
+                            {canUploadDeliverable && !isSuperseded && (
+                              <button
+                                type="button"
+                                disabled={uploading}
+                                style={{ marginLeft: "0.5rem", fontSize: "0.8rem" }}
+                                onClick={() => {
+                                  setAttachingMilestoneIndex(i);
+                                  setReplacingDeliverable({
+                                    id: d.id,
+                                    version: d.version ?? 1,
+                                    fileName: d.fileName,
+                                  });
+                                  setUploadError(null);
+                                  setUploadSuccess(null);
+                                  setUploadProgress(null);
+                                }}
+                              >
+                                Replace
+                              </button>
+                            )}
+                          </li>
+                        );
+                      })}
                     </ul>
                   )}
 
-                  {(() => {
-                    const offChainMilestone = offChainJob?.milestones?.find(
-                      (om) => om.index === i,
-                    );
-                    if (!offChainMilestone) return null;
-                    const reviewStatus = offChainMilestone.status;
-                    return (
-                      <div style={{ marginTop: "0.35rem", fontSize: "0.85rem" }}>
-                        {reviewStatus === "SUBMITTED" && (
-                          <span className="badge badge-funded">
-                            Awaiting Review
-                            {offChainMilestone.submittedAt
-                              ? ` · submitted ${formatDateTime(offChainMilestone.submittedAt)}`
-                              : ""}
-                          </span>
-                        )}
-                        {reviewStatus === "REVISION_REQUESTED" && (
-                          <span className="badge badge-disputed">
-                            Revision Requested
-                            {offChainMilestone.revisionRequestedAt
-                              ? ` · ${formatDateTime(offChainMilestone.revisionRequestedAt)}`
-                              : ""}
-                          </span>
-                        )}
-                        {offChainMilestone.changeRequests &&
-                          offChainMilestone.changeRequests.length > 0 && (
-                            <ul
-                              style={{
-                                margin: "0.35rem 0 0",
-                                paddingLeft: "1.25rem",
-                              }}
-                            >
-                              {offChainMilestone.changeRequests.map((cr) => (
-                                <li key={cr.id}>
-                                  <strong>[{cr.status}]</strong> {cr.reason}
-                                  {cr.resubmissionNote
-                                    ? ` — Resubmission: ${cr.resubmissionNote}`
-                                    : ""}
-                                </li>
-                              ))}
-                            </ul>
-                          )}
-                        {milestoneActionError && (
-                          <p role="alert" className="alert alert-error">
-                            {milestoneActionError}
-                          </p>
-                        )}
-                        {isClient &&
-                          isActive &&
-                          !isSettled &&
-                          offChainMilestone.id &&
-                          reviewStatus === "SUBMITTED" && (
-                            <div style={{ marginTop: "0.35rem" }}>
-                              <button
-                                type="button"
-                                className="btn-secondary"
-                                disabled={milestoneActionBusy}
-                                onClick={() => {
-                                  setChangeRequestIndex(changeRequestIndex === i ? null : i);
-                                  setMilestoneActionError(null);
-                                }}
-                              >
-                                {changeRequestIndex === i ? "Cancel Request" : "Request Changes"}
-                              </button>
-                              {changeRequestIndex === i && (
-                                <form
-                                  onSubmit={(e) =>
-                                    void handleRequestChanges(e, offChainMilestone.id!)
-                                  }
-                                  style={{ marginTop: "0.35rem" }}
-                                >
-                                  <textarea
-                                    aria-label="Requested changes"
-                                    rows={2}
-                                    value={changeRequestReason}
-                                    onChange={(e) => setChangeRequestReason(e.target.value)}
-                                    placeholder="Describe the changes needed..."
-                                    required
-                                    style={{ width: "100%" }}
-                                  />
-                                  <button
-                                    type="submit"
-                                    className="btn-primary"
-                                    disabled={milestoneActionBusy || !changeRequestReason.trim()}
-                                  >
-                                    Submit Change Request
-                                  </button>
-                                </form>
-                              )}
-                            </div>
-                          )}
-                        {isFreelancer &&
-                          isActive &&
-                          !isSettled &&
-                          offChainMilestone.id &&
-                          reviewStatus === "PENDING" && (
-                            <div style={{ marginTop: "0.35rem" }}>
-                              <button
-                                type="button"
-                                className="btn-secondary"
-                                disabled={milestoneActionBusy}
-                                onClick={() => void handleSubmitMilestone(offChainMilestone.id!)}
-                              >
-                                Submit for Review
-                              </button>
-                            </div>
-                          )}
-                        {isFreelancer &&
-                          isActive &&
-                          !isSettled &&
-                          offChainMilestone.id &&
-                          reviewStatus === "REVISION_REQUESTED" && (
-                            <div style={{ marginTop: "0.35rem" }}>
-                              <button
-                                type="button"
-                                className="btn-primary"
-                                disabled={milestoneActionBusy}
-                                onClick={() => {
-                                  setResubmitIndex(resubmitIndex === i ? null : i);
-                                  setMilestoneActionError(null);
-                                }}
-                              >
-                                {resubmitIndex === i ? "Cancel Resubmit" : "Resubmit Revision"}
-                              </button>
-                              {resubmitIndex === i && (
-                                <form
-                                  onSubmit={(e) =>
-                                    void handleResubmitMilestone(e, offChainMilestone.id!)
-                                  }
-                                  style={{ marginTop: "0.35rem" }}
-                                >
-                                  <textarea
-                                    aria-label="Resubmission note"
-                                    rows={2}
-                                    value={resubmitNote}
-                                    onChange={(e) => setResubmitNote(e.target.value)}
-                                    placeholder="Summarize the revisions made..."
-                                    style={{ width: "100%" }}
-                                  />
-                                  <button
-                                    type="submit"
-                                    className="btn-primary"
-                                    disabled={milestoneActionBusy}
-                                  >
-                                    Confirm Resubmission
-                                  </button>
-                                </form>
-                              )}
-                            </div>
-                          )}
-                      </div>
-                    );
-                  })()}
+                  {isFreelancer && !canUploadDeliverable && uploadBlockedReason && (
+                    <p className="muted" style={{ margin: "0.35rem 0 0", fontSize: "0.85rem" }}>
+                      {uploadBlockedReason}
+                    </p>
+                  )}
 
-                  {isFreelancer && isActive && !isSettled && (
+                  {canUploadDeliverable && (
                     <div style={{ marginTop: "0.5rem" }}>
                       <button
                         type="button"
                         disabled={uploading}
                         onClick={() => {
-                          setAttachingMilestoneIndex(attachingMilestoneIndex === i ? null : i);
+                          const closing = attachingMilestoneIndex === i;
+                          setAttachingMilestoneIndex(closing ? null : i);
+                          setReplacingDeliverable(null);
                           setUploadError(null);
                           setUploadSuccess(null);
                           setUploadProgress(null);
@@ -1805,6 +1756,12 @@ export default function JobDetail() {
                             background: "var(--surface)",
                           }}
                         >
+                          {replacingDeliverable && (
+                            <p style={{ margin: "0 0 0.5rem", fontSize: "0.85rem" }}>
+                              Replacing <strong>v{replacingDeliverable.version}</strong> (
+                              {replacingDeliverable.fileName})
+                            </p>
+                          )}
                           <label>
                             Select File
                             <br />
@@ -1874,13 +1831,17 @@ export default function JobDetail() {
                               ? "Uploading…"
                               : uploadError && selectedFile
                                 ? "Retry Upload"
-                                : "Upload Deliverable"}
+                                : replacingDeliverable
+                                  ? "Upload Replacement"
+                                  : "Upload Deliverable"}
                           </button>
                         </form>
                       )}
                     </div>
                   )}
                 </div>
+                  );
+                })()}
               </li>
             );
           })}

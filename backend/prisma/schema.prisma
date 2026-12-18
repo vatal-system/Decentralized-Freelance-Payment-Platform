@@ -363,6 +363,8 @@ model Dispute {
   /// Snapshot of the on-chain ownership check (dispute id, escrow contract,
   /// raised_by, dispute_for mapping) recorded at verification time (#514).
   verificationEvidence     Json?
+  /// Legal hold flag preventing automatic retention purge of dispute evidence (#534).
+  legalHold                Boolean       @default(false)
   createdAt                DateTime      @default(now())
 
   /// Notes and attachments each party submitted before arbitration (#78).
@@ -499,46 +501,85 @@ model DisputeApproval {
 }
 
 model DisputeEvidence {
-  id        String   @id @default(cuid())
-  disputeId String
-  dispute   Dispute  @relation(fields: [disputeId], references: [id], onDelete: Cascade)
-  authorId  String
-  author    User     @relation("DisputeEvidenceAuthor", fields: [authorId], references: [id])
-  /// The party's written submission. Null when only a file was attached.
-  note      String?
-  fileName  String?
-  fileUrl   String?
-  fileSize  Int?
-  fileType  String?
+  id           String    @id @default(cuid())
+  disputeId    String
+  dispute      Dispute   @relation(fields: [disputeId], references: [id], onDelete: Cascade)
+  authorId     String
+  author       User      @relation("DisputeEvidenceAuthor", fields: [authorId], references: [id])
+  /// The party's written submission. Null when only a file was attached or after retention purge.
+  note         String?
+  fileName     String?
+  fileUrl      String?
+  fileSize     Int?
+  fileType     String?
   /// SHA-256 of inline attachment bytes (not of the data URL wrapper).
-  checksum  String?
-  createdAt DateTime @default(now())
+  checksum     String?
+  /// Canonical SHA-256 digest of the submitted evidence payload (note/file metadata/bytes) (#534).
+  contentHash  String?
+  /// Byte size of the evidence payload (#534).
+  contentBytes Int?
+  /// Timestamp when sensitive content was redacted/purged by the retention policy (#534).
+  purgedAt     DateTime?
+  createdAt    DateTime  @default(now())
 
   // Reads are "this dispute's evidence, oldest first", cursor-paginated on
   // (createdAt, id).
   @@index([disputeId, createdAt, id])
+  @@index([purgedAt])
+}
+
+/// Audit log of reads and downloads of dispute evidence (#534).
+/// Retained independently of evidence payload redaction; never stores sensitive content.
+model DisputeEvidenceAccessLog {
+  id           String   @id @default(cuid())
+  disputeId    String
+  evidenceId   String?
+  actorAddress String
+  action       String
+  createdAt    DateTime @default(now())
+
+  @@index([disputeId, createdAt])
+  @@index([evidenceId, createdAt])
+  @@index([actorAddress, createdAt])
 }
 
 // ---------------------------------------------------------------------------
 // Ratings — mirrors on-chain reputation contract
 // ---------------------------------------------------------------------------
+enum RatingStatus {
+  PENDING
+  CONFIRMED
+  FAILED
+  REJECTED
+}
+
 model Rating {
-  id        String   @id @default(cuid())
-  jobId     String
-  job       Job      @relation(fields: [jobId], references: [id])
-  raterId   String
-  rater     User     @relation("RatingsGiven", fields: [raterId], references: [id])
-  rateeId   String
-  ratee     User     @relation("RatingsReceived", fields: [rateeId], references: [id])
-  score     Int // 1–5
-  comment   String?
-  createdAt DateTime @default(now())
+  id               String       @id @default(cuid())
+  jobId            String
+  job              Job          @relation(fields: [jobId], references: [id])
+  raterId          String
+  rater            User         @relation("RatingsGiven", fields: [raterId], references: [id])
+  rateeId          String
+  ratee            User         @relation("RatingsReceived", fields: [rateeId], references: [id])
+  score            Int // 1–5
+  /// Optional plain-text review comment, sanitized and bounded to 500 chars (#524).
+  comment          String?
+  status           RatingStatus @default(PENDING)
+  txHash           String?      @unique
+  confirmedLedger  Int?
+  confirmedEventId String?
+  confirmedAt      DateTime?
+  failureReason    String?
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
 
   @@unique([raterId, jobId])
   // GET /api/jobs/:id `include: { ratings: true }` joins on jobId.
   @@index([jobId])
-  // GET /api/reputation/:address aggregates `WHERE rateeId = ?` (via stellarAddress).
+  // GET /api/reputation/:address aggregates `WHERE rateeId = ? AND status = 'CONFIRMED'`.
   @@index([rateeId])
+  @@index([rateeId, status])
+  @@index([status])
   // Ratings submitted by a rater (issue #92; also the prefix of the unique below).
   @@index([raterId])
 }
@@ -743,24 +784,35 @@ model IndexerDeadLetter {
 // same event, so a cursor rewind upserts the row instead of duplicating history.
 // ---------------------------------------------------------------------------
 model ChainEvent {
-  id        String   @id
-  /// Escrow the event belongs to. A user's history is the events on the escrows
-  /// of their jobs, so this is the lookup key. Deliberately not a foreign key:
-  /// an event can arrive before the off-chain job record exists, and it is still
-  /// a record of something that happened on-chain.
-  escrowId  BigInt
+  id         String   @id
+  /// Escrow the event belongs to when escrow-scoped; null for dispute-only
+  /// (e.g. `approved`) or contract governance/configuration events (#530).
+  escrowId   BigInt?
+  /// On-chain dispute ID when the event is dispute-scoped (e.g. `approved`,
+  /// `raised`, `dispute_resolved`) (#530).
+  disputeId  BigInt?
+  /// Contract address that emitted the event, when reported by RPC (#530).
+  contractId String?
+  /// Zero-based event index within the transaction/ledger when available.
+  eventIndex Int?
   /// Event name from topic0, e.g. `funded`, `milestone_released` (docs/EVENTS.md).
-  action    String
+  action     String
   /// Value the event moved, in the asset's base units, when it carries one.
-  amount    Decimal? @db.Decimal(36, 18)
+  amount     Decimal? @db.Decimal(36, 18)
+  /// Typed JSON-safe decoded event payload for audit/receipt reconstruction (#530).
+  payload    Json?
   /// Hash of the transaction that emitted the event, for the explorer link.
-  txHash    String?
-  ledger    Int
+  txHash     String?
+  ledger     Int
   /// Ledger close time reported by RPC; falls back to the row's receipt time.
-  createdAt DateTime @default(now())
+  createdAt  DateTime @default(now())
 
   // A history query is "events for this escrow, in order".
   @@index([escrowId, ledger])
+  // Dispute audit queries filter by disputeId ordered by ledger (#530).
+  @@index([disputeId, ledger])
+  // Governance/config audit queries filter by contractId ordered by ledger (#530).
+  @@index([contractId, ledger])
   // Audit and compliance queries filter by event action ordered by ledger (issue #274)
   @@index([action, ledger])
 }
@@ -873,20 +925,32 @@ enum ProposalStatus {
 // Deliverables — off-chain milestone attachments (issue #65)
 // ---------------------------------------------------------------------------
 model Deliverable {
-  id           String    @id @default(cuid())
+  id           String            @id @default(cuid())
   milestoneId  String
-  milestone    Milestone @relation(fields: [milestoneId], references: [id], onDelete: Cascade)
+  milestone    Milestone         @relation(fields: [milestoneId], references: [id], onDelete: Cascade)
+  version      Int               @default(1)
+  status       DeliverableStatus @default(CURRENT)
+  replacesId   String?           @unique
+  replaces     Deliverable?      @relation("DeliverableReplacement", fields: [replacesId], references: [id], onDelete: SetNull)
+  replacedBy   Deliverable?      @relation("DeliverableReplacement")
+  replacedAt   DateTime?
   fileName     String
   fileUrl      String
   fileSize     Int?
   fileType     String?
   description  String?
   uploadedById String
-  uploadedBy   User      @relation("UploadedDeliverables", fields: [uploadedById], references: [id])
-  createdAt    DateTime  @default(now())
+  uploadedBy   User              @relation("UploadedDeliverables", fields: [uploadedById], references: [id])
+  createdAt    DateTime          @default(now())
 
-  @@index([milestoneId])
+  @@unique([milestoneId, version])
+  @@index([milestoneId, status])
   @@index([uploadedById])
+}
+
+enum DeliverableStatus {
+  CURRENT
+  SUPERSEDED
 }
 
 // ---------------------------------------------------------------------------
