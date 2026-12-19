@@ -29,7 +29,11 @@ import {
   submitProposal,
   fetchProposals,
   assignFreelancer,
+  fetchJob,
   fetchJobByEscrow,
+  fetchNotifications,
+  authTokenStorageKey,
+  getCachedAuthToken,
   type JobApi,
 } from "./api";
 
@@ -154,6 +158,7 @@ describe("fetchUserJobs", () => {
 
 describe("fetchJobByEscrow (Issue #252)", () => {
   afterEach(() => {
+    clearAuthToken();
     vi.unstubAllGlobals();
   });
 
@@ -193,6 +198,166 @@ describe("fetchJobByEscrow (Issue #252)", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     await expect(fetchJobByEscrow(10)).rejects.toThrow(/Could not load job by escrow \(HTTP 500\)/);
+  });
+});
+
+describe("fetchJob and fetchJobByEscrow optional auth (Issue #444)", () => {
+  const ADDRESS_A = "GCLIENT_A";
+  const ADDRESS_B = "GCLIENT_B";
+
+  function authorizationOf(init?: RequestInit): string | null {
+    const headers = init?.headers;
+    if (!headers) return null;
+    if (headers instanceof Headers) return headers.get("Authorization");
+    if (Array.isArray(headers)) {
+      const entry = headers.find(([key]) => key.toLowerCase() === "authorization");
+      return entry?.[1] ?? null;
+    }
+    const record = headers as Record<string, string>;
+    const key = Object.keys(record).find((k) => k.toLowerCase() === "authorization");
+    return key ? record[key] : null;
+  }
+
+  beforeEach(() => {
+    clearAuthToken();
+    sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    clearAuthToken();
+    sessionStorage.clear();
+    vi.unstubAllGlobals();
+  });
+
+  it("omits Authorization when anonymous", async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ id: "job-1", proposals: [] }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await fetchJob("job-1");
+    await fetchJobByEscrow(7n);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [, jobInit] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const [, escrowInit] = fetchMock.mock.calls[1] as unknown as [string, RequestInit];
+    expect(authorizationOf(jobInit)).toBeNull();
+    expect(authorizationOf(escrowInit)).toBeNull();
+  });
+
+  it("attaches the cached bearer token for fetchJob when a session exists", async () => {
+    sessionStorage.setItem(authTokenStorageKey(ADDRESS_A), "jwt-a");
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ id: "job-1", proposals: [{ id: "p1" }] }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await fetchJob("job-1", ADDRESS_A);
+
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toContain("/api/jobs/job-1");
+    expect(authorizationOf(init)).toBe("Bearer jwt-a");
+  });
+
+  it("attaches the cached bearer token for fetchJobByEscrow (positional and options forms)", async () => {
+    sessionStorage.setItem(authTokenStorageKey(ADDRESS_A), "jwt-a");
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ id: "job-7", escrowId: 7 }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await fetchJobByEscrow(7n, ADDRESS_A);
+    await fetchJobByEscrow(7n, { address: ADDRESS_A });
+
+    for (const call of fetchMock.mock.calls as unknown as Array<[string, RequestInit]>) {
+      expect(call[0]).toContain("/api/jobs/by-escrow/7");
+      expect(authorizationOf(call[1])).toBe("Bearer jwt-a");
+    }
+  });
+
+  it("reuses the only cached session when no address is passed explicitly", async () => {
+    sessionStorage.setItem(authTokenStorageKey(ADDRESS_A), "jwt-auto");
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ id: "job-1", proposals: [{ id: "p1" }] }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await fetchJob("job-1");
+
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(authorizationOf(init)).toBe("Bearer jwt-auto");
+  });
+
+  it("a 401 on one address clears only that address's cached token", async () => {
+    sessionStorage.setItem(authTokenStorageKey(ADDRESS_A), "jwt-a");
+    sessionStorage.setItem(authTokenStorageKey(ADDRESS_B), "jwt-b");
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(fetchJob("job-1", ADDRESS_A)).rejects.toThrow(/HTTP 401/);
+
+    expect(getCachedAuthToken(ADDRESS_A)).toBeNull();
+    expect(sessionStorage.getItem(authTokenStorageKey(ADDRESS_A))).toBeNull();
+    expect(getCachedAuthToken(ADDRESS_B)).toBe("jwt-b");
+    expect(sessionStorage.getItem(authTokenStorageKey(ADDRESS_B))).toBe("jwt-b");
+  });
+
+  it("fetchProposals passes the wallet address so 401 does not clear another session", async () => {
+    sessionStorage.setItem(authTokenStorageKey(ADDRESS_A), "jwt-a");
+    sessionStorage.setItem(authTokenStorageKey(ADDRESS_B), "jwt-b");
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(fetchProposals("job-1", "jwt-a", ADDRESS_A)).rejects.toThrow(/HTTP 401/);
+
+    expect(getCachedAuthToken(ADDRESS_A)).toBeNull();
+    expect(getCachedAuthToken(ADDRESS_B)).toBe("jwt-b");
+  });
+});
+
+describe("fetchNotifications pagination options (Issue #446)", () => {
+  afterEach(() => {
+    clearAuthToken();
+    vi.unstubAllGlobals();
+  });
+
+  it("builds cursor, limit and address-scoped requests", async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({ notifications: [], unreadCount: 4, nextCursor: "next-1" }),
+        { status: 200 },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const data = await fetchNotifications("jwt-1", {
+      cursor: "cursor-1",
+      limit: 20,
+      address: "GCLIENT",
+    });
+
+    expect(data.nextCursor).toBe("next-1");
+    const [url] = fetchMock.mock.calls[0] as unknown as [string];
+    const params = new URL(url).searchParams;
+    expect(params.get("cursor")).toBe("cursor-1");
+    expect(params.get("limit")).toBe("20");
+    expect(params.get("unread")).toBeNull();
+  });
+
+  it("keeps the legacy boolean unreadOnly signature working", async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ notifications: [], unreadCount: 0 }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await fetchNotifications("jwt-1", true);
+
+    const [url] = fetchMock.mock.calls[0] as unknown as [string];
+    expect(new URL(url).searchParams.get("unread")).toBe("true");
   });
 });
 

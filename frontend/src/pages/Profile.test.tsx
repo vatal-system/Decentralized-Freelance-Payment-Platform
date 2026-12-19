@@ -276,23 +276,29 @@ describe("Profile reputation", () => {
     const assignmentCheckbox = screen.getByLabelText(
       "I am assigned to a job",
     ) as HTMLInputElement;
+    const cancellationCheckbox = screen.getByLabelText(
+      "A job I applied to is cancelled",
+    ) as HTMLInputElement;
 
     expect(disputeCheckbox.checked).toBe(true);
     expect(releaseCheckbox.checked).toBe(false);
     expect(refundCheckbox.checked).toBe(true);
     expect(proposalCheckbox.checked).toBe(false);
     expect(assignmentCheckbox.checked).toBe(true);
+    expect(cancellationCheckbox.checked).toBe(true);
 
     // Modify notification prefs
     fireEvent.click(releaseCheckbox);
     fireEvent.click(refundCheckbox);
     fireEvent.click(proposalCheckbox);
     fireEvent.click(assignmentCheckbox);
+    fireEvent.click(cancellationCheckbox);
 
     expect(releaseCheckbox.checked).toBe(true);
     expect(refundCheckbox.checked).toBe(false);
     expect(proposalCheckbox.checked).toBe(true);
     expect(assignmentCheckbox.checked).toBe(false);
+    expect(cancellationCheckbox.checked).toBe(false);
 
     // Submit the prefs form (not the email form)
     fireEvent.click(screen.getByRole("button", { name: "Save Preferences" }));
@@ -306,6 +312,7 @@ describe("Profile reputation", () => {
           notifyOnRefund: false,
           notifyOnProposal: true,
           notifyOnAssignment: false,
+          notifyOnCancellation: false,
         },
         "test-jwt-token",
       );
@@ -460,7 +467,7 @@ describe("Profile transaction history (#72)", () => {
 });
 
 describe("Profile notification preferences — issue #448", () => {
-  it("loads and displays all five notification toggles for the owner", async () => {
+  it("loads and displays all six notification toggles for the owner", async () => {
     h.wallet.publicKey = ADDRESS;
     h.api.fetchUserProfile.mockResolvedValue({
       id: "u-1",
@@ -498,6 +505,9 @@ describe("Profile notification preferences — issue #448", () => {
     expect(
       (screen.getByLabelText("I am assigned to a job") as HTMLInputElement).checked,
     ).toBe(false);
+    expect(
+      (screen.getByLabelText("A job I applied to is cancelled") as HTMLInputElement).checked,
+    ).toBe(true);
   });
 
   it("shows verified email status when emailVerifiedAt is set", async () => {
@@ -628,6 +638,9 @@ describe("Profile notification preferences — issue #448", () => {
     await waitFor(() => {
       expect(
         (screen.getByLabelText("A milestone is released") as HTMLInputElement).checked,
+      ).toBe(false);
+      expect(
+        (screen.getByLabelText("A job I applied to is cancelled") as HTMLInputElement).checked,
       ).toBe(false);
     });
   });

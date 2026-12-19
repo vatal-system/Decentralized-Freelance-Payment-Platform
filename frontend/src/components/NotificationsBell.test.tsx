@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { BrowserRouter } from "react-router-dom";
 import NotificationsBell from "./NotificationsBell";
 import * as api from "../lib/api";
@@ -149,7 +149,11 @@ describe("NotificationsBell component (#66)", () => {
     fireEvent.click(readBtn);
 
     await waitFor(() => {
-      expect(api.markNotificationRead).toHaveBeenCalledWith("token_abc", "notif-1");
+      expect(api.markNotificationRead).toHaveBeenCalledWith(
+        "token_abc",
+        "notif-1",
+        mockWallet.publicKey,
+      );
       expect(screen.queryByText("1")).toBeNull();
     });
   });
@@ -185,7 +189,10 @@ describe("NotificationsBell component (#66)", () => {
     fireEvent.click(markAllBtn);
 
     await waitFor(() => {
-      expect(api.markAllNotificationsRead).toHaveBeenCalledWith("token_abc");
+      expect(api.markAllNotificationsRead).toHaveBeenCalledWith(
+        "token_abc",
+        mockWallet.publicKey,
+      );
       expect(screen.queryByText("Mark all as read")).toBeNull();
     });
   });
@@ -208,9 +215,288 @@ describe("NotificationsBell component (#66)", () => {
 
     await waitFor(() => {
       expect(api.authenticate).toHaveBeenCalledWith(address, mockWallet.signMessage);
-      expect(api.fetchNotifications).toHaveBeenCalledWith("token_abc");
+      expect(api.fetchNotifications).toHaveBeenCalledWith("token_abc", {
+        address,
+      });
     });
     expect(sessionStorage.getItem(api.authTokenStorageKey(address))).toBeNull();
+  });
+
+  it("surfaces authentication failures as a visible retryable error instead of console.warn", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.mocked(api.authenticate).mockRejectedValueOnce(new Error("User rejected signature"));
+    vi.mocked(api.fetchNotifications).mockResolvedValue({ notifications: [], unreadCount: 0 });
+
+    render(
+      <BrowserRouter>
+        <NotificationsBell />
+      </BrowserRouter>,
+    );
+
+    const bellBtn = await screen.findByRole("button", { name: /Notifications/ });
+    fireEvent.click(bellBtn);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("User rejected signature");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(warnSpy).not.toHaveBeenCalledWith("Notification auth failed:", expect.anything());
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(api.fetchNotifications).toHaveBeenCalledWith("token_abc", {
+        address: mockWallet.publicKey,
+      });
+    });
+    warnSpy.mockRestore();
+  });
+
+  it("stops polling and sends no authenticated requests after disconnect", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(api.fetchNotifications).mockResolvedValue({ notifications: [], unreadCount: 0 });
+
+      const { container, rerender } = render(
+        <BrowserRouter>
+          <NotificationsBell />
+        </BrowserRouter>,
+      );
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(api.fetchNotifications).toHaveBeenCalledTimes(1);
+
+      mockWallet.publicKey = null as unknown as string;
+      rerender(
+        <BrowserRouter>
+          <NotificationsBell />
+        </BrowserRouter>,
+      );
+      expect(container.firstChild).toBeNull();
+
+      vi.mocked(api.fetchNotifications).mockClear();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(40000);
+      });
+      expect(api.fetchNotifications).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("recovers after a 401 by re-authenticating and retrying", async () => {
+    vi.mocked(api.fetchNotifications)
+      .mockRejectedValueOnce(
+        new api.ApiError({
+          status: 401,
+          code: "UNAUTHORIZED",
+          message: "Invalid or expired token",
+        }),
+      )
+      .mockResolvedValueOnce({
+        notifications: [
+          {
+            id: "notif-recovered",
+            userId: "u1",
+            jobId: "job-10",
+            type: "FUNDED",
+            title: "Recovered Notification",
+            message: "Loaded after retry.",
+            read: false,
+            createdAt: "2026-10-16T12:00:00.000Z",
+          },
+        ],
+        unreadCount: 1,
+      });
+
+    render(
+      <BrowserRouter>
+        <NotificationsBell />
+      </BrowserRouter>,
+    );
+
+    const bellBtn = await screen.findByRole("button", { name: /Notifications/ });
+    fireEvent.click(bellBtn);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Invalid or expired token");
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    expect(await screen.findByText("Recovered Notification")).toBeTruthy();
+    expect(api.authenticate).toHaveBeenCalledTimes(2);
+    expect(api.fetchNotifications).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("NotificationsBell pagination (#446)", () => {
+  const makeNotification = (id: string, title: string): api.NotificationApi => ({
+    id,
+    userId: "u1",
+    jobId: "job-10",
+    type: "FUNDED",
+    title,
+    message: `${title} message`,
+    read: false,
+    createdAt: "2026-10-16T12:00:00.000Z",
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    sessionStorage.clear();
+    mockWallet.publicKey = "GBTESTUSER11111111111111111111111111111111111111111111111";
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("loads the first page, appends pages via nextCursor and deduplicates overlapping rows", async () => {
+    vi.mocked(api.fetchNotifications)
+      .mockResolvedValueOnce({
+        notifications: [makeNotification("n1", "First"), makeNotification("n2", "Second")],
+        unreadCount: 3,
+        nextCursor: "cursor-1",
+      })
+      .mockResolvedValueOnce({
+        notifications: [makeNotification("n2", "Second"), makeNotification("n3", "Third")],
+        unreadCount: 3,
+        nextCursor: null,
+      });
+
+    render(
+      <BrowserRouter>
+        <NotificationsBell />
+      </BrowserRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: /Notifications/ }));
+    expect(await screen.findByText("First")).toBeTruthy();
+    expect(api.fetchNotifications).toHaveBeenNthCalledWith(1, "token_abc", {
+      address: mockWallet.publicKey,
+    });
+
+    const loadMore = screen.getByRole("button", { name: /Load more/i });
+    expect(loadMore.getAttribute("aria-label")).toBe("Load more notifications");
+    fireEvent.click(loadMore);
+
+    expect(await screen.findByText("Third")).toBeTruthy();
+    expect(screen.getAllByText("Second")).toHaveLength(1);
+    expect(api.fetchNotifications).toHaveBeenNthCalledWith(2, "token_abc", {
+      cursor: "cursor-1",
+      address: mockWallet.publicKey,
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /Load more/i })).toBeNull();
+    });
+  });
+
+  it("shows a load-more error and retries the same cursor", async () => {
+    vi.mocked(api.fetchNotifications)
+      .mockResolvedValueOnce({
+        notifications: [makeNotification("n1", "First")],
+        unreadCount: 2,
+        nextCursor: "cursor-1",
+      })
+      .mockRejectedValueOnce(
+        new api.ApiError({
+          status: 500,
+          code: "INTERNAL_SERVER_ERROR",
+          message: "Could not load page (HTTP 500)",
+        }),
+      )
+      .mockResolvedValueOnce({
+        notifications: [makeNotification("n2", "Second")],
+        unreadCount: 2,
+        nextCursor: null,
+      });
+
+    render(
+      <BrowserRouter>
+        <NotificationsBell />
+      </BrowserRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: /Notifications/ }));
+    expect(await screen.findByText("First")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /Load more/i }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Could not load more notifications");
+    expect(alert.textContent).toContain("HTTP 500");
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Second")).toBeTruthy();
+    expect(api.fetchNotifications).toHaveBeenNthCalledWith(3, "token_abc", {
+      cursor: "cursor-1",
+      address: mockWallet.publicKey,
+    });
+  });
+
+  it("resets pagination and rows when the wallet address changes", async () => {
+    vi.mocked(api.fetchNotifications)
+      .mockResolvedValueOnce({
+        notifications: [makeNotification("a1", "Account A one")],
+        unreadCount: 2,
+        nextCursor: "cursor-a",
+      })
+      .mockResolvedValueOnce({
+        notifications: [makeNotification("a2", "Account A two")],
+        unreadCount: 2,
+        nextCursor: "cursor-a2",
+      })
+      .mockResolvedValueOnce({
+        notifications: [makeNotification("b1", "Account B one")],
+        unreadCount: 1,
+        nextCursor: null,
+      });
+
+    const firstAddress = mockWallet.publicKey;
+    const { rerender } = render(
+      <BrowserRouter>
+        <NotificationsBell />
+      </BrowserRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: /Notifications/ }));
+    expect(await screen.findByText("Account A one")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Load more/i }));
+    expect(await screen.findByText("Account A two")).toBeTruthy();
+
+    const secondAddress = "GBSECONDUSER2222222222222222222222222222222222222222222222";
+    mockWallet.publicKey = secondAddress;
+    rerender(
+      <BrowserRouter>
+        <NotificationsBell />
+      </BrowserRouter>,
+    );
+
+    expect(await screen.findByText("Account B one")).toBeTruthy();
+    expect(screen.queryByText("Account A one")).toBeNull();
+    expect(screen.queryByText("Account A two")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Load more/i })).toBeNull();
+    expect(api.fetchNotifications).toHaveBeenNthCalledWith(3, "token_abc", {
+      address: secondAddress,
+    });
+    expect(firstAddress).not.toBe(secondAddress);
+  });
+
+  it("shows an empty state with no load-more button when there are no notifications", async () => {
+    vi.mocked(api.fetchNotifications).mockResolvedValue({
+      notifications: [],
+      unreadCount: 0,
+      nextCursor: null,
+    });
+
+    render(
+      <BrowserRouter>
+        <NotificationsBell />
+      </BrowserRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: /Notifications/ }));
+    expect(await screen.findByText("No notifications yet.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Load more/i })).toBeNull();
   });
 });
 

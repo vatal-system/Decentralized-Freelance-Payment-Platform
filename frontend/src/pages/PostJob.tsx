@@ -358,7 +358,7 @@ export default function PostJob() {
 
       // Verify linkage first so a recovered attempt never creates a duplicate
       // job for an escrow that is already attached to one.
-      const existing = await fetchJobByEscrow(BigInt(record.escrowId));
+      const existing = await fetchJobByEscrow(BigInt(record.escrowId), record.wallet);
       if (existing?.id) {
         clearPendingEscrow();
         setPendingEscrow(null);

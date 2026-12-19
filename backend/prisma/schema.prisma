@@ -27,6 +27,8 @@ model User {
   notifyOnRefund     Boolean   @default(false)
   notifyOnProposal   Boolean   @default(false)
   notifyOnAssignment Boolean   @default(false)
+  /// Email applicants when the client withdraws an unfunded job (issue #443).
+  notifyOnCancellation Boolean @default(false)
   /// Email for due-soon and overdue milestone reminders (issue #458).
   notifyOnReminder   Boolean   @default(false)
   /// Timestamp when the account was erased via DELETE /api/users/me (#538).
@@ -895,6 +897,7 @@ enum NotificationType {
   SUBMITTED
   REVISION_REQUESTED
   MILESTONE_REMINDER
+  JOB_CANCELLED
 }
 
 // ---------------------------------------------------------------------------

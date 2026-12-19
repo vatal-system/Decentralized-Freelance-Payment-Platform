@@ -134,6 +134,7 @@ export interface NotificationUser {
   notifyOnRefund?: boolean;
   notifyOnProposal?: boolean;
   notifyOnAssignment?: boolean;
+  notifyOnCancellation?: boolean;
 }
 
 export interface NotificationProposal {
@@ -357,6 +358,58 @@ export async function notifyJobAssigned(
     });
   } catch (err) {
     console.error(`[notifications] Failed to send job assignment email to ${freelancer.email}:`, err);
+  }
+}
+
+/**
+ * Dispatches an email notification to applicants whose pending proposals were
+ * withdrawn because the client cancelled the job (issue #443).
+ * Only sends to applicants with an email set and `notifyOnCancellation: true`.
+ */
+export async function notifyJobCancelled(
+  job: NotificationJob,
+  applicants: NotificationUser | NotificationUser[],
+  details?: { reason?: string },
+): Promise<void> {
+  const provider = getEmailProvider();
+  const list = Array.isArray(applicants) ? applicants : [applicants];
+  const recipients = list.filter(
+    (u): u is NotificationUser => Boolean(u && u.email && u.notifyOnCancellation),
+  );
+  if (recipients.length === 0) return;
+
+  const maskedTitle = maskAddresses(job.title);
+  const maskedReason = details?.reason ? maskAddresses(details.reason) : "";
+  const maskedClient = job.client
+    ? maskAddresses(
+        job.client.displayName
+          ? `${job.client.displayName} (${shortAddress(job.client.stellarAddress)})`
+          : shortAddress(job.client.stellarAddress),
+      )
+    : "The client";
+
+  for (const applicant of recipients) {
+    const text = [
+      `Hello,`,
+      ``,
+      `The job "${maskedTitle}" has been cancelled by ${maskedClient}.`,
+      `Your pending proposal was withdrawn.`,
+      maskedReason ? `Reason: ${maskedReason}` : "",
+      ``,
+      `Please visit the platform to browse other open jobs.`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    try {
+      await provider.sendEmail({
+        to: applicant.email!,
+        subject: maskAddresses(`[Notification] Job Cancelled: ${job.title}`),
+        text,
+      });
+    } catch (err) {
+      console.error(`[notifications] Failed to send job cancelled email to ${applicant.email}:`, err);
+    }
   }
 }
 

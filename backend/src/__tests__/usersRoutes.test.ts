@@ -593,6 +593,7 @@ describe("DELETE /api/users/me (Issue #310)", () => {
         notifyOnRefund: false,
         notifyOnProposal: false,
         notifyOnAssignment: false,
+        notifyOnCancellation: false,
         notifyOnReminder: false,
       }),
     });

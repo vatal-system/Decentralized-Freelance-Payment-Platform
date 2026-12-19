@@ -264,13 +264,48 @@ async function apiFetchWithAuth(
   }
 }
 
+function headerBearerToken(headers: HeadersInit | undefined): string | undefined {
+  if (!headers) return undefined;
+  let value: string | null = null;
+  if (headers instanceof Headers) {
+    value = headers.get("Authorization");
+  } else if (Array.isArray(headers)) {
+    const entry = headers.find(([key]) => key.toLowerCase() === "authorization");
+    value = entry?.[1] ?? null;
+  } else {
+    const record = headers as Record<string, string>;
+    const key = Object.keys(record).find((k) => k.toLowerCase() === "authorization");
+    value = key ? record[key] : null;
+  }
+  const match = value ? /^Bearer\s+(.+)$/i.exec(value.trim()) : null;
+  return match?.[1];
+}
+
+/** Read the `sub` claim from a JWT without verifying it (used only for cache scoping). */
+function addressFromJwt(token: string): string | undefined {
+  try {
+    const segment = token.split(".")[1];
+    if (!segment) return undefined;
+    const base64 = segment.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, "=");
+    const decoded = atob(padded);
+    const payload = JSON.parse(decoded) as { sub?: unknown };
+    return typeof payload.sub === "string" && payload.sub.length > 0
+      ? payload.sub
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Wrap an authenticated fetch so a 401 pauses the request, asks the app to
  * re-authenticate, and then retries it with the fresh token.
  *
  * `address` is the wallet whose cached token should be dropped on 401. When it
- * is omitted the whole cache is cleared, which is safe because a 401 means the
- * presented token is no longer accepted. Concurrent 401s all join one pending
+ * is omitted it is derived from the presented bearer token's JWT `sub` claim so
+ * a 401 clears only the rejected session; only an unidentifiable token falls
+ * back to clearing the whole cache. Concurrent 401s all join one pending
  * session and are settled together; the retried request is a raw fetch so a
  * repeated 401 surfaces to its caller instead of starting an infinite loop.
  */
@@ -283,7 +318,9 @@ async function fetchWithAuth(
   const res = await apiFetch(url, init);
   if (res.status !== 401) return res;
 
-  clearAuthToken(address);
+  const presentedToken = _token ?? headerBearerToken(init.headers);
+  const rejectedAddress = address ?? (presentedToken ? addressFromJwt(presentedToken) : undefined);
+  clearAuthToken(rejectedAddress);
 
   if (sessionExpiredListeners.size === 0) {
     return res;
@@ -589,9 +626,102 @@ export async function fetchJobs(
   return (await fetchJobsPage(query, signal)).data;
 }
 
-/** Fetch a single job by id (used for milestone deliverables, issue #65). */
-export async function fetchJob(id: string): Promise<JobApi> {
-  const res = await apiFetch(`${API_BASE_URL}/api/jobs/${encodeURIComponent(id)}`);
+export interface JobFetchOptions {
+  /** Wallet address whose cached bearer token should ride along when present. */
+  address?: string;
+  signal?: AbortSignal;
+}
+
+type OptionalAuthArg = string | AbortSignal | JobFetchOptions | undefined | null;
+
+function normalizeOptionalAuthArgs(
+  second?: OptionalAuthArg,
+  third?: OptionalAuthArg,
+): { address?: string; signal?: AbortSignal } {
+  let address: string | undefined;
+  let signal: AbortSignal | undefined;
+  for (const arg of [second, third]) {
+    if (typeof arg === "string") {
+      if (!address) address = arg;
+    } else if (arg && typeof arg === "object" && "aborted" in arg) {
+      if (!signal) signal = arg as AbortSignal;
+    } else if (arg && typeof arg === "object") {
+      const options = arg as JobFetchOptions;
+      if (typeof options.address === "string" && !address) address = options.address;
+      if (options.signal && !signal) signal = options.signal;
+    }
+  }
+  return { address, signal };
+}
+
+/**
+ * Resolve the cached token for an optional-auth read. With an explicit address
+ * only that session is considered; without one, a single cached session on
+ * this browser is reused so direct callers still benefit from owner scoping.
+ */
+function resolveCachedAuth(address?: string): { address?: string; token?: string } {
+  if (address) {
+    const token = getCachedAuthToken(address);
+    return token ? { address, token } : { address };
+  }
+  for (const [cachedAddress, cached] of tokenCache) {
+    if (cached.expiresAt > Date.now()) {
+      return { address: cachedAddress, token: cached.token };
+    }
+  }
+  try {
+    const storage = globalThis.sessionStorage;
+    if (storage) {
+      const keys: string[] = [];
+      for (let i = 0; i < storage.length; i++) {
+        const key = storage.key(i);
+        if (key?.startsWith(TOKEN_KEY_PREFIX)) keys.push(key);
+      }
+      for (const key of keys) {
+        const cachedAddress = key.slice(TOKEN_KEY_PREFIX.length);
+        const token = cachedAddress ? getCachedAuthToken(cachedAddress) : null;
+        if (token) return { address: cachedAddress, token };
+      }
+    }
+  } catch {
+    // Ignore storage access errors and treat the read as anonymous.
+  }
+  return {};
+}
+
+async function fetchOptionalAuth(
+  url: string,
+  address?: string,
+  signal?: AbortSignal,
+): Promise<Response> {
+  const auth = resolveCachedAuth(address);
+  if (!auth.token) return apiFetch(url, { signal });
+  return apiFetchWithAuth(
+    auth.address,
+    url,
+    { headers: withBearer(undefined, auth.token), signal },
+    auth.token,
+  );
+}
+
+/**
+ * Fetch a single job by id (used for milestone deliverables, issue #65).
+ *
+ * The endpoint uses optionalAuth so clients see every proposal, freelancers
+ * see their own and anonymous visitors see none; attach the cached bearer
+ * token of the connected wallet when one exists (issue #444).
+ */
+export async function fetchJob(
+  id: string,
+  addressOrSignalOrOptions?: OptionalAuthArg,
+  signalOrAddress?: OptionalAuthArg,
+): Promise<JobApi> {
+  const { address, signal } = normalizeOptionalAuthArgs(addressOrSignalOrOptions, signalOrAddress);
+  const res = await fetchOptionalAuth(
+    `${API_BASE_URL}/api/jobs/${encodeURIComponent(id)}`,
+    address,
+    signal,
+  );
   if (!res.ok) throw await parseApiError(res, `Could not load job (HTTP ${res.status})`);
   return (await res.json()) as JobApi;
 }
@@ -599,15 +729,19 @@ export async function fetchJob(id: string): Promise<JobApi> {
 /**
  * Direct lookup for a job by its on-chain escrow ID (issue #173, #252).
  * Returns null if the job does not exist or has not been indexed yet (HTTP 404).
- * Throws on other non-2xx responses.
+ * Throws on other non-2xx responses. Attaches the cached token when available
+ * (issue #444).
  */
 export async function fetchJobByEscrow(
   escrowId: string | number | bigint,
-  signal?: AbortSignal,
+  addressOrSignalOrOptions?: OptionalAuthArg,
+  signalOrAddress?: OptionalAuthArg,
 ): Promise<JobApi | null> {
-  const res = await apiFetch(
+  const { address, signal } = normalizeOptionalAuthArgs(addressOrSignalOrOptions, signalOrAddress);
+  const res = await fetchOptionalAuth(
     `${API_BASE_URL}/api/jobs/by-escrow/${encodeURIComponent(escrowId.toString())}`,
-    { signal },
+    address,
+    signal,
   );
   if (res.status === 404) return null;
   if (!res.ok) throw await parseApiError(res, `Could not load job by escrow (HTTP ${res.status})`);
@@ -615,9 +749,13 @@ export async function fetchJobByEscrow(
 }
 
 /** Fetch the proposals submitted for a job (issue #63). */
-export async function fetchProposals(jobId: string, token: string): Promise<ProposalApi[]> {
+export async function fetchProposals(
+  jobId: string,
+  token: string,
+  address?: string,
+): Promise<ProposalApi[]> {
   const res = await apiFetchWithAuth(
-    undefined,
+    address,
     `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/proposals`,
     { headers: { Authorization: `Bearer ${token}` } },
     token,
@@ -1611,11 +1749,21 @@ export async function fetchDisputeEconomics(): Promise<DisputeEconomicsApi> {
 // Notifications (#66)
 // ---------------------------------------------------------------------------
 
+export type NotificationTypeApi =
+  | "FUNDED"
+  | "RELEASED"
+  | "DISPUTED"
+  | "RESOLVED"
+  | "SUBMITTED"
+  | "REVISION_REQUESTED"
+  | "MILESTONE_REMINDER"
+  | "JOB_CANCELLED";
+
 export interface NotificationApi {
   id: string;
   userId: string;
   jobId: string | null;
-  type: "FUNDED" | "RELEASED" | "DISPUTED" | "RESOLVED";
+  type: NotificationTypeApi;
   title: string;
   message: string;
   read: boolean;
@@ -1625,20 +1773,45 @@ export interface NotificationApi {
 export interface NotificationsResponse {
   notifications: NotificationApi[];
   unreadCount: number;
+  /** Opaque cursor for the next page; null/absent when there are no more rows. */
+  nextCursor?: string | null;
+}
+
+export interface FetchNotificationsOptions {
+  unreadOnly?: boolean;
+  /** Cursor returned by a previous page (issue #446). */
+  cursor?: string | null;
+  /** Page size accepted by the backend cursor pagination API. */
+  limit?: number;
+  /** Wallet address whose cached token should be cleared on 401 (issue #444). */
+  address?: string;
+  signal?: AbortSignal;
 }
 
 /** Fetch user notifications (requires bearer token). */
 export async function fetchNotifications(
   token: string,
-  unreadOnly = false,
-  signal?: AbortSignal,
+  optionsOrUnreadOnly: FetchNotificationsOptions | boolean = {},
+  maybeSignal?: AbortSignal,
+  maybeAddress?: string,
 ): Promise<NotificationsResponse> {
+  const options: FetchNotificationsOptions =
+    typeof optionsOrUnreadOnly === "boolean"
+      ? { unreadOnly: optionsOrUnreadOnly, signal: maybeSignal, address: maybeAddress }
+      : optionsOrUnreadOnly;
+
+  const params = new URLSearchParams();
+  if (options.unreadOnly) params.set("unread", "true");
+  if (options.cursor) params.set("cursor", options.cursor);
+  if (options.limit !== undefined) params.set("limit", String(options.limit));
+  const query = params.toString();
+
   const res = await apiFetchWithAuth(
-    undefined,
-    `${API_BASE_URL}/api/notifications${unreadOnly ? "?unread=true" : ""}`,
+    options.address,
+    `${API_BASE_URL}/api/notifications${query ? `?${query}` : ""}`,
     {
       headers: { Authorization: `Bearer ${token}` },
-      signal,
+      signal: options.signal,
     },
     token,
   );
@@ -1650,9 +1823,10 @@ export async function fetchNotifications(
 export async function markNotificationRead(
   token: string,
   notificationId: string,
+  address?: string,
 ): Promise<NotificationApi> {
   const res = await apiFetchWithAuth(
-    undefined,
+    address,
     `${API_BASE_URL}/api/notifications/${notificationId}/read`,
     {
       method: "PATCH",
@@ -1665,9 +1839,12 @@ export async function markNotificationRead(
 }
 
 /** Mark all notifications for the user as read. */
-export async function markAllNotificationsRead(token: string): Promise<void> {
+export async function markAllNotificationsRead(
+  token: string,
+  address?: string,
+): Promise<void> {
   const res = await apiFetchWithAuth(
-    undefined,
+    address,
     `${API_BASE_URL}/api/notifications/read-all`,
     {
       method: "PATCH",
@@ -2011,6 +2188,7 @@ export interface UserProfileApi {
   notifyOnRefund?: boolean;
   notifyOnProposal?: boolean;
   notifyOnAssignment?: boolean;
+  notifyOnCancellation?: boolean;
 }
 
 export interface UpdateUserProfileInput {
@@ -2022,6 +2200,7 @@ export interface UpdateUserProfileInput {
   notifyOnRefund?: boolean;
   notifyOnProposal?: boolean;
   notifyOnAssignment?: boolean;
+  notifyOnCancellation?: boolean;
 }
 
 /** Read a public profile (and, for the owner, the notification preferences). */

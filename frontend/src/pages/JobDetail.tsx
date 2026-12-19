@@ -177,9 +177,9 @@ function readFileAsDataUrlWithProgress(
  * JobDetail is keyed by the on-chain escrow id; the reputation API keys a rating
  * on the off-chain job id, so resolve one to the other directly via by-escrow API (issue #173, #252).
  */
-async function findJobIdByEscrow(escrowId: bigint): Promise<string | null> {
+async function findJobIdByEscrow(escrowId: bigint, address?: string): Promise<string | null> {
   try {
-    const job = await fetchJobByEscrow(escrowId);
+    const job = await fetchJobByEscrow(escrowId, address);
     return job?.id ?? null;
   } catch {
     return null;
@@ -335,7 +335,7 @@ export default function JobDetail() {
 
   const loadJobDeliverables = useCallback(async (jobIdToLoad: string) => {
     try {
-      const job = await fetchJob(jobIdToLoad);
+      const job = await fetchJob(jobIdToLoad, publicKey ?? undefined);
       if (job) {
         setOffChainJob(job);
       }
@@ -351,7 +351,7 @@ export default function JobDetail() {
     } catch {
       // Job might not have off-chain record
     }
-  }, []);
+  }, [publicKey]);
 
   const refresh = useCallback(async (): Promise<boolean> => {
     if (escrowId === null) return true;
@@ -423,15 +423,20 @@ export default function JobDetail() {
     hasPendingWrite,
   ]);
 
-  // Load off-chain job data once so evidence, approvals and deliverables can
-  // scope to it; this is separate from the escrow poll so the poll callback
-  // stays stable (and does not restart every time the job id resolves).
+  // Load off-chain job data once per escrow/account so evidence, approvals and
+  // deliverables can scope to it; this is separate from the escrow poll so the
+  // poll callback stays stable. Re-running when the wallet changes re-reads the
+  // owner-scoped proposals/deliverables with the new caller's token (#444).
+  const [offChainLoadedKey, setOffChainLoadedKey] = useState<string | null>(null);
   useEffect(() => {
-    if (escrowId === null || offChainJob) return;
+    if (escrowId === null) return;
+    const lookupKey = `${escrowId}:${publicKey ?? ""}`;
+    if (offChainLoadedKey === lookupKey) return;
     let cancelled = false;
-    void fetchJobByEscrow(escrowId)
+    void fetchJobByEscrow(escrowId, publicKey ?? undefined)
       .then((job) => {
         if (cancelled || !job?.id) return;
+        setOffChainLoadedKey(lookupKey);
         setCachedJobId(job.id);
         setOffChainJobId(job.id);
         setOffChainJob(job);
@@ -443,7 +448,7 @@ export default function JobDetail() {
     return () => {
       cancelled = true;
     };
-  }, [escrowId, offChainJob, loadJobDeliverables]);
+  }, [escrowId, publicKey, offChainLoadedKey, loadJobDeliverables]);
 
   // Poll with exponential backoff after failures (#518), resetting to POLL_MS
   // on success; cleanup cancels the pending timer and any in-flight follow-up.
@@ -527,7 +532,7 @@ export default function JobDetail() {
     }
     let cancelled = false;
     setJobLookupDone(false);
-    void findJobIdByEscrow(escrowId)
+    void findJobIdByEscrow(escrowId, publicKey)
       .then((id) => {
         if (cancelled) return;
         setCachedJobId(id);
@@ -694,7 +699,7 @@ export default function JobDetail() {
       // Use cached job ID if available; otherwise resolve it
       let jobIdToUse = cachedJobId;
       if (!jobIdToUse) {
-        jobIdToUse = await findJobIdByEscrow(escrowId);
+        jobIdToUse = await findJobIdByEscrow(escrowId, publicKey);
         if (jobIdToUse) setCachedJobId(jobIdToUse);
       }
       if (!jobIdToUse) {
@@ -755,7 +760,7 @@ export default function JobDetail() {
 
     let jobIdToUse = cachedJobId;
     if (!jobIdToUse) {
-      jobIdToUse = await findJobIdByEscrow(escrowId);
+      jobIdToUse = await findJobIdByEscrow(escrowId, publicKey);
       if (jobIdToUse) setCachedJobId(jobIdToUse);
     }
 
@@ -1068,7 +1073,7 @@ export default function JobDetail() {
 
       let targetJobId = offChainJobId || cachedJobId;
       if (!targetJobId && escrowId !== null) {
-        targetJobId = await findJobIdByEscrow(escrowId);
+        targetJobId = await findJobIdByEscrow(escrowId, publicKey);
         if (controller.signal.aborted) return;
         if (targetJobId) setCachedJobId(targetJobId);
       }
@@ -1171,7 +1176,7 @@ export default function JobDetail() {
     try {
       let jobIdToUse = record.dbJobId ?? cachedJobId;
       if (!jobIdToUse) {
-        jobIdToUse = await findJobIdByEscrow(escrow);
+        jobIdToUse = await findJobIdByEscrow(escrow, publicKey);
         if (jobIdToUse) setCachedJobId(jobIdToUse);
       }
       if (jobIdToUse && jobIdToUse !== record.dbJobId) {

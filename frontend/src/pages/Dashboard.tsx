@@ -391,7 +391,7 @@ export default function Dashboard() {
       try {
         if (!publicKey) throw new Error("Connect your wallet to view applicants");
         const token = await authenticate(publicKey, signMessage);
-        const list = await fetchProposals(targetJobId, token);
+        const list = await fetchProposals(targetJobId, token, publicKey);
         setApplicants((prev) => ({ ...prev, [targetJobId]: list }));
       } catch (err) {
         setActionMessage(err instanceof Error ? err.message : "Failed to load proposals");
@@ -464,7 +464,7 @@ export default function Dashboard() {
       const token = await authenticate(publicKey, signMessage);
       await assignFreelancer(targetJobId, freelancerAddress, token);
       setActionMessage("Freelancer assigned successfully!");
-      const updatedList = await fetchProposals(targetJobId, token);
+      const updatedList = await fetchProposals(targetJobId, token, publicKey);
       setApplicants((prev) => ({ ...prev, [targetJobId]: updatedList }));
       void load(1, false);
     } catch (err) {

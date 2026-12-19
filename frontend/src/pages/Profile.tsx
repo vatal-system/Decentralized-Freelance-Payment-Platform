@@ -86,12 +86,13 @@ export default function Profile() {
   >("idle");
   const [emailMessage, setEmailMessage] = useState<string | null>(null);
 
-  // Notification preference state for all five flags (issue #448).
+  // Notification preference state for all six flags (issue #448, #443).
   const [notifyOnDispute, setNotifyOnDispute] = useState(true);
   const [notifyOnRelease, setNotifyOnRelease] = useState(true);
   const [notifyOnRefund, setNotifyOnRefund] = useState(true);
   const [notifyOnProposal, setNotifyOnProposal] = useState(true);
   const [notifyOnAssignment, setNotifyOnAssignment] = useState(true);
+  const [notifyOnCancellation, setNotifyOnCancellation] = useState(true);
   const [prefStatus, setPrefStatus] = useState<
     "idle" | "loading" | "saving" | "saved" | "error"
   >("idle");
@@ -179,6 +180,7 @@ export default function Profile() {
           setNotifyOnRefund(profile.notifyOnRefund ?? true);
           setNotifyOnProposal(profile.notifyOnProposal ?? true);
           setNotifyOnAssignment(profile.notifyOnAssignment ?? true);
+          setNotifyOnCancellation(profile.notifyOnCancellation ?? true);
         }
         setPrefStatus("idle");
       })
@@ -214,6 +216,7 @@ export default function Profile() {
         setNotifyOnRefund(updated.notifyOnRefund ?? false);
         setNotifyOnProposal(updated.notifyOnProposal ?? false);
         setNotifyOnAssignment(updated.notifyOnAssignment ?? false);
+        setNotifyOnCancellation(updated.notifyOnCancellation ?? false);
         setEmailStatus("pending-verification");
         setEmailMessage(
           "Verification email sent. Check your inbox and verify before enabling notifications.",
@@ -229,7 +232,7 @@ export default function Profile() {
   }
 
   /**
-   * Save only the five notification preference toggles. Requires a verified email
+   * Save only the six notification preference toggles. Requires a verified email
    * on the server side; the backend 400 is surfaced here rather than optimistically
    * reporting success (issue #448).
    */
@@ -247,6 +250,7 @@ export default function Profile() {
           notifyOnRefund,
           notifyOnProposal,
           notifyOnAssignment,
+          notifyOnCancellation,
         },
         token,
       );
@@ -552,6 +556,15 @@ export default function Profile() {
                   onChange={(e) => setNotifyOnAssignment(e.target.checked)}
                 />{" "}
                 I am assigned to a job
+              </label>
+              <br />
+              <label>
+                <input
+                  type="checkbox"
+                  checked={notifyOnCancellation}
+                  onChange={(e) => setNotifyOnCancellation(e.target.checked)}
+                />{" "}
+                A job I applied to is cancelled
               </label>
             </fieldset>
 

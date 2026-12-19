@@ -986,7 +986,7 @@ describe("JobDetail direct by-escrow lookup (Issue #252)", () => {
     render(<JobDetail />);
 
     await waitFor(() => {
-      expect(h.fetchJobByEscrow).toHaveBeenCalledWith(7n);
+      expect(h.fetchJobByEscrow).toHaveBeenCalledWith(7n, CLIENT);
     });
     // Verifies the redundant dual 100-item fetchJobs calls are eliminated
     expect(h.fetchJobs).not.toHaveBeenCalled();
@@ -1677,7 +1677,7 @@ describe("JobDetail deliverable upload safeguards (Issue #451)", () => {
     });
 
     expect(await screen.findByText("persisted-after-refresh.pdf")).toBeTruthy();
-    expect(h.fetchJob).toHaveBeenLastCalledWith("job-1");
+    expect(h.fetchJob).toHaveBeenLastCalledWith("job-1", FREELANCER);
     expect(await screen.findByText("Deliverable attached successfully!")).toBeTruthy();
   });
 

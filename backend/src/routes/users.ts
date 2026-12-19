@@ -539,6 +539,7 @@ usersRouter.get("/me/export", requireAuth, async (_req, res, next) => {
         notifyOnRefund: user.notifyOnRefund,
         notifyOnProposal: user.notifyOnProposal,
         notifyOnAssignment: user.notifyOnAssignment,
+        notifyOnCancellation: user.notifyOnCancellation,
         notifyOnReminder: user.notifyOnReminder,
         createdAt: user.createdAt,
       },
@@ -599,6 +600,7 @@ usersRouter.delete("/me", requireAuth, async (_req, res, next) => {
           notifyOnRefund: false,
           notifyOnProposal: false,
           notifyOnAssignment: false,
+          notifyOnCancellation: false,
           notifyOnReminder: false,
         },
       });
@@ -721,6 +723,7 @@ export const updateSchema = z.object({
   notifyOnRefund: z.boolean().optional(),
   notifyOnProposal: z.boolean().optional(),
   notifyOnAssignment: z.boolean().optional(),
+  notifyOnCancellation: z.boolean().optional(),
   notifyOnReminder: z.boolean().optional(),
 });
 
@@ -780,6 +783,7 @@ usersRouter.put("/me", requireAuth, validate(updateSchema), async (req, res, nex
           notifyOnRefund: false,
           notifyOnProposal: false,
           notifyOnAssignment: false,
+          notifyOnCancellation: false,
           notifyOnReminder: false,
           emailVerifiedAt: null, // Reset verification when email changes
         });

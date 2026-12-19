@@ -535,7 +535,7 @@ describe("PostJob escrow recovery state machine (#509)", () => {
     await renderWithEnv({ VITE_XLM_CONTRACT_ID: "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC" });
     fireEvent.click(await screen.findByRole("button", { name: "Resume Linking" }));
 
-    await waitFor(() => expect(h.api.fetchJobByEscrow).toHaveBeenCalledWith(12n));
+    await waitFor(() => expect(h.api.fetchJobByEscrow).toHaveBeenCalledWith(12n, "GCLIENT"));
     expect(h.api.createJob).not.toHaveBeenCalled();
     expect(h.api.linkEscrowId).not.toHaveBeenCalled();
     expect(localStorage.getItem("postjob_pending_escrow")).toBeNull();

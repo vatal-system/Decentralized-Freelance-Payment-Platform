@@ -4,7 +4,6 @@ import { useWallet } from "../hooks/wallet-context";
 import {
   authenticate,
   fetchNotifications,
-  getCachedAuthToken,
   markAllNotificationsRead,
   markNotificationRead,
   type NotificationApi,
@@ -33,6 +32,9 @@ export default function NotificationsBell() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -48,18 +50,11 @@ export default function NotificationsBell() {
 
   const getValidToken = useCallback(async (): Promise<string | null> => {
     if (!publicKey) return null;
-    // Shared cache with lib/api: clearing auth tokens (logout/account switch)
-    // immediately invalidates what the notification poller may present.
-    let token = getCachedAuthToken(publicKey);
-    if (!token) {
-      try {
-        token = await authenticate(publicKey, signMessage);
-      } catch (err) {
-        console.warn("Notification auth failed:", err);
-        return null;
-      }
-    }
-    return token;
+    // authenticate() is the shared token layer (memory + sessionStorage), so a
+    // logout/account switch invalidates what the poller may present (#445).
+    // Failures surface to the caller as a visible retryable error instead of
+    // being swallowed here.
+    return authenticate(publicKey, signMessage);
   }, [publicKey, signMessage]);
 
   const loadNotifications = useCallback(async () => {
@@ -67,6 +62,9 @@ export default function NotificationsBell() {
     const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
+    setNextCursor(null);
+    setLoadMoreError(null);
+    setLoadingMore(false);
     try {
       const token = await getValidToken();
       if (seq !== loadSeqRef.current) return;
@@ -74,10 +72,11 @@ export default function NotificationsBell() {
         setLoading(false);
         return;
       }
-      const data = await fetchNotifications(token);
+      const data = await fetchNotifications(token, { address: publicKey });
       if (seq !== loadSeqRef.current) return;
       setNotifications(data.notifications);
       setUnreadCount(data.unreadCount);
+      setNextCursor(data.nextCursor ?? null);
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
@@ -86,16 +85,52 @@ export default function NotificationsBell() {
     }
   }, [publicKey, getValidToken]);
 
+  const loadMore = useCallback(async () => {
+    if (!publicKey || !nextCursor || loadingMore) return;
+    const seq = loadSeqRef.current;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    try {
+      const token = await getValidToken();
+      if (seq !== loadSeqRef.current) return;
+      if (!token) {
+        setLoadingMore(false);
+        return;
+      }
+      const data = await fetchNotifications(token, {
+        cursor: nextCursor,
+        address: publicKey,
+      });
+      if (seq !== loadSeqRef.current) return;
+      setNotifications((prev) => {
+        const seen = new Set(prev.map((n) => n.id));
+        const appended = data.notifications.filter((n) => !seen.has(n.id));
+        return [...prev, ...appended];
+      });
+      setUnreadCount(data.unreadCount);
+      setNextCursor(data.nextCursor ?? null);
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      setLoadMoreError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (seq === loadSeqRef.current) setLoadingMore(false);
+    }
+  }, [publicKey, getValidToken, nextCursor, loadingMore]);
+
   useEffect(() => {
-    // Account switch/disconnect must not leave the previous account's data or
-    // error visible while the new token is being established, and any in-flight
-    // response from the previous account must be ignored.
+    // Account switch/disconnect must not leave the previous account's data,
+    // pagination cursor or error visible while the new token is being
+    // established, and any in-flight response from the previous account must
+    // be ignored.
     loadSeqRef.current += 1;
     setNotifications([]);
     setUnreadCount(0);
     setError(null);
     setActionError(null);
     setLoading(false);
+    setNextCursor(null);
+    setLoadingMore(false);
+    setLoadMoreError(null);
     if (publicKey) {
       void loadNotifications();
       // Poll every 15 seconds while connected
@@ -171,13 +206,17 @@ export default function NotificationsBell() {
   const handleMarkAsRead = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
     setActionError(null);
-    const token = await getValidToken();
-    if (!token) {
+    if (!publicKey) {
       setActionError("Reconnect your wallet to update notifications.");
       return;
     }
     try {
-      await markNotificationRead(token, id);
+      const token = await getValidToken();
+      if (!token) {
+        setActionError("Reconnect your wallet to update notifications.");
+        return;
+      }
+      await markNotificationRead(token, id, publicKey);
       setNotifications((prev) =>
         prev.map((n) => (n.id === id ? { ...n, read: true } : n)),
       );
@@ -190,13 +229,17 @@ export default function NotificationsBell() {
 
   const handleMarkAllRead = async () => {
     setActionError(null);
-    const token = await getValidToken();
-    if (!token) {
+    if (!publicKey) {
       setActionError("Reconnect your wallet to update notifications.");
       return;
     }
     try {
-      await markAllNotificationsRead(token);
+      const token = await getValidToken();
+      if (!token) {
+        setActionError("Reconnect your wallet to update notifications.");
+        return;
+      }
+      await markAllNotificationsRead(token, publicKey);
       setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
       setUnreadCount(0);
     } catch (err) {
@@ -213,9 +256,13 @@ export default function NotificationsBell() {
       ? `Error loading notifications: ${error}`
       : loading
         ? "Loading notifications"
-        : unreadCount > 0
-          ? `${unreadCount} unread notification${unreadCount === 1 ? "" : "s"}`
-          : "No unread notifications";
+        : loadingMore
+          ? "Loading more notifications"
+          : loadMoreError
+            ? `Error loading more notifications: ${loadMoreError}`
+            : unreadCount > 0
+              ? `${unreadCount} unread notification${unreadCount === 1 ? "" : "s"}`
+              : "No unread notifications";
 
   return (
     <div
@@ -436,6 +483,63 @@ export default function NotificationsBell() {
               </li>
             ))}
           </ul>
+
+          {loadMoreError && (
+            <div
+              role="alert"
+              style={{
+                margin: "8px 0",
+                color: "#c53030",
+                fontSize: "12px",
+                display: "flex",
+                gap: "8px",
+                alignItems: "center",
+                flexWrap: "wrap",
+              }}
+            >
+              <span>Could not load more notifications: {loadMoreError}</span>
+              <button
+                type="button"
+                onClick={() => void loadMore()}
+                disabled={loadingMore}
+                aria-busy={loadingMore}
+                style={{
+                  background: "none",
+                  border: "1px solid #c53030",
+                  borderRadius: "4px",
+                  color: "#c53030",
+                  fontSize: "11px",
+                  cursor: "pointer",
+                  padding: "2px 6px",
+                }}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {nextCursor && (
+            <div style={{ marginTop: "8px", textAlign: "center" }}>
+              <button
+                type="button"
+                onClick={() => void loadMore()}
+                disabled={loadingMore}
+                aria-busy={loadingMore}
+                aria-label="Load more notifications"
+                style={{
+                  background: "none",
+                  border: "1px solid #3182ce",
+                  borderRadius: "4px",
+                  color: "#3182ce",
+                  fontSize: "12px",
+                  cursor: "pointer",
+                  padding: "4px 10px",
+                }}
+              >
+                {loadingMore ? "Loading more…" : "Load more"}
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

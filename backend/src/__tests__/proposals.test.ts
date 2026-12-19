@@ -273,6 +273,81 @@ describe("Job Proposals API (Issue #63)", () => {
       expect(h.proposal.create).not.toHaveBeenCalled();
     });
 
+    it("runs the proposal insert inside a Serializable transaction that re-checks job status", async () => {
+      const token = await tokenFor(FREELANCER);
+      h.job.findUnique.mockResolvedValue({
+        id: "job_1",
+        title: "Open job",
+        status: "CREATED",
+        freelancerId: null,
+        client: { id: "client_user_id", stellarAddress: CLIENT },
+      });
+      h.user.upsert.mockResolvedValue({
+        id: "user_freelancer_id",
+        stellarAddress: FREELANCER,
+      });
+      h.proposal.create.mockResolvedValue({
+        id: "proposal_serial",
+        jobId: "job_1",
+        freelancerId: "user_freelancer_id",
+        status: "PENDING",
+      });
+
+      let attempts = 0;
+      h.$transaction.mockImplementation((fn: (tx: typeof h) => Promise<unknown>) => {
+        attempts++;
+        if (attempts === 1) {
+          return Promise.reject(
+            Object.assign(new Error("could not serialize access"), { code: "P2034" }),
+          );
+        }
+        return fn(h);
+      });
+
+      const res = await fetch(`${baseUrl}/api/jobs/job_1/proposals`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ coverLetter: "Retry-safe application" }),
+      });
+
+      expect(res.status).toBe(201);
+      expect(attempts).toBe(2);
+      expect(h.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+        isolationLevel: "Serializable",
+      });
+      expect(h.proposal.create).toHaveBeenCalledTimes(1);
+    });
+
+    it("re-checks the job inside the transaction and refuses a cancelled job without inserting", async () => {
+      const token = await tokenFor(FREELANCER);
+      h.job.findUnique.mockResolvedValue({
+        id: "job_1",
+        status: "CANCELLED",
+        freelancerId: null,
+        client: { id: "client_user_id", stellarAddress: CLIENT },
+      });
+
+      const res = await fetch(`${baseUrl}/api/jobs/job_1/proposals`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ coverLetter: "Too late to apply" }),
+      });
+
+      expect(res.status).toBe(400);
+      const json = (await res.json()) as { error?: string | { message?: string } };
+      const errorMessage = typeof json.error === "string" ? json.error : json.error?.message;
+      expect(errorMessage).toMatch(/not open for proposals/i);
+      // The lookup must happen through the transaction client, not an outer read.
+      expect(h.$transaction).toHaveBeenCalledTimes(1);
+      expect(h.proposal.create).not.toHaveBeenCalled();
+    });
+
     it("returns 409 conflict when duplicate proposal submitted", async () => {
       const token = await tokenFor(FREELANCER);
       h.job.findUnique.mockResolvedValue({

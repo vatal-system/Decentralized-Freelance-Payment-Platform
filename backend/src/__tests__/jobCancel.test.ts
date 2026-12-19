@@ -3,9 +3,11 @@
  *
  * Issue #81: an off-chain job that was created but never funded can be
  * withdrawn by its client, and a cancelled job must stop appearing in the open
- * listing. The route is exercised over HTTP with `prisma` stubbed, so these
- * assertions cover the authorization and state rules (who may cancel, which
- * statuses are cancellable) plus the writes the route issues.
+ * listing.
+ *
+ * Issue #443: the status flip, pending-proposal rejection and applicant
+ * notification rows commit in one Serializable transaction, assigned/funded
+ * jobs are refused with 409, and opted-in applicants receive an email.
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,11 +15,13 @@ import express from "express";
 import type { Server } from "node:http";
 import { Keypair } from "@stellar/stellar-sdk";
 import { SignJWT } from "jose";
+import type { EmailMessage, EmailProvider } from "../lib/notifications";
 
 const CLIENT = Keypair.random().publicKey();
 const STRANGER = Keypair.random().publicKey();
 
 const db = vi.hoisted(() => ({
+  $transaction: vi.fn(),
   job: {
     findUnique: vi.fn(),
     update: vi.fn(),
@@ -26,12 +30,24 @@ const db = vi.hoisted(() => ({
     findUnique: vi.fn(),
   },
   proposal: {
+    findMany: vi.fn(),
     updateMany: vi.fn(),
+  },
+  notification: {
+    upsert: vi.fn(),
   },
 }));
 
 vi.mock("../db", () => ({ prisma: db }));
 
+class TestEmailProvider implements EmailProvider {
+  public sent: EmailMessage[] = [];
+  async sendEmail(message: EmailMessage): Promise<void> {
+    this.sent.push(message);
+  }
+}
+
+let emailProvider: TestEmailProvider;
 let baseUrl: string;
 let server: Server;
 
@@ -58,11 +74,21 @@ afterAll(async () => {
   );
 });
 
-beforeEach(() => {
+beforeEach(async () => {
+  emailProvider = new TestEmailProvider();
+  const { setEmailProvider } = await import("../lib/notifications");
+  setEmailProvider(emailProvider);
+
+  db.$transaction.mockReset();
+  db.$transaction.mockImplementation((fn: (tx: typeof db) => Promise<unknown>) => fn(db));
   db.job.findUnique.mockReset();
   db.job.update.mockReset();
   db.user.findUnique.mockReset();
+  db.proposal.findMany.mockReset();
+  db.proposal.findMany.mockResolvedValue([]);
   db.proposal.updateMany.mockReset();
+  db.notification.upsert.mockReset();
+  db.notification.upsert.mockResolvedValue({});
   // `requireAuth` loads the caller's current session before the handler runs.
   db.user.findUnique.mockImplementation(
     ({ where, select }: { where: { stellarAddress: string }; select?: { sessions?: unknown } }) =>
@@ -94,6 +120,7 @@ async function cancel(jobId: string, address: string = CLIENT) {
 function job(overrides: Record<string, unknown> = {}) {
   return {
     id: "job_1",
+    title: "Build a payment widget",
     clientId: "client_user_id",
     client: { stellarAddress: CLIENT },
     status: "CREATED",
@@ -141,6 +168,7 @@ describe("POST /api/jobs/:id/cancel", () => {
     expect(res.body.error.message).toMatch(/unfunded CREATED job/);
     expect(db.job.update).not.toHaveBeenCalled();
     expect(db.proposal.updateMany).not.toHaveBeenCalled();
+    expect(db.notification.upsert).not.toHaveBeenCalled();
   });
 
   it("refuses a CREATED job that already has an escrow id", async () => {
@@ -152,25 +180,152 @@ describe("POST /api/jobs/:id/cancel", () => {
 
     expect(res.status).toBe(409);
     expect(db.job.update).not.toHaveBeenCalled();
+    expect(db.proposal.updateMany).not.toHaveBeenCalled();
   });
 
-  it("cancels an unfunded CREATED job and rejects pending proposals", async () => {
+  it("refuses to cancel a job that already has an assigned freelancer", async () => {
+    db.job.findUnique.mockResolvedValue(job({ freelancerId: "freelancer_1" }));
+
+    const res = await cancel("job_1");
+
+    expect(res.status).toBe(409);
+    expect(res.body.error.message).toMatch(/unfunded CREATED job/);
+    expect(db.job.update).not.toHaveBeenCalled();
+    expect(db.proposal.updateMany).not.toHaveBeenCalled();
+    expect(db.notification.upsert).not.toHaveBeenCalled();
+  });
+
+  it("cancels an unfunded CREATED job and rejects pending proposals in one Serializable transaction", async () => {
+    const applicant = {
+      id: "freelancer_1",
+      stellarAddress: "GFREELANCER1",
+      displayName: "Ada",
+      email: "ada@example.com",
+      notifyOnCancellation: true,
+    };
     db.job.findUnique.mockResolvedValue(job());
     db.job.update.mockResolvedValue(job({ status: "CANCELLED" }));
-    db.proposal.updateMany.mockResolvedValue({ count: 2 });
+    db.proposal.findMany.mockResolvedValue([
+      { id: "prop_1", freelancerId: applicant.id, freelancer: applicant },
+    ]);
+    db.proposal.updateMany.mockResolvedValue({ count: 1 });
 
     const res = await cancel("job_1");
 
     expect(res.status).toBe(200);
     expect(res.body.status).toBe("CANCELLED");
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
+    expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+      isolationLevel: "Serializable",
+    });
     expect(db.job.update).toHaveBeenCalledWith({
       where: { id: "job_1" },
       data: { status: "CANCELLED" },
+    });
+    expect(db.proposal.findMany).toHaveBeenCalledWith({
+      where: { jobId: "job_1", status: "PENDING" },
+      include: { freelancer: true },
     });
     expect(db.proposal.updateMany).toHaveBeenCalledWith({
       where: { jobId: "job_1", status: "PENDING" },
       data: { status: "REJECTED" },
     });
+
+    // Persistent notification record is written for the rejected applicant.
+    expect(db.notification.upsert).toHaveBeenCalledTimes(1);
+    expect(db.notification.upsert).toHaveBeenCalledWith({
+      where: { dedupeKey: "job-cancelled:job_1:freelancer_1" },
+      create: expect.objectContaining({
+        userId: "freelancer_1",
+        jobId: "job_1",
+        type: "JOB_CANCELLED",
+        dedupeKey: "job-cancelled:job_1:freelancer_1",
+      }),
+      update: {},
+    });
+
+    // Opted-in applicant also receives the cancellation email.
+    expect(emailProvider.sent).toHaveLength(1);
+    expect(emailProvider.sent[0].to).toBe("ada@example.com");
+    expect(emailProvider.sent[0].subject).toContain("Job Cancelled");
+    expect(emailProvider.sent[0].text).toContain("Your pending proposal was withdrawn");
+  });
+
+  it("notifies every pending applicant and skips email for those not opted in", async () => {
+    const optedIn = {
+      id: "freelancer_1",
+      stellarAddress: "GFREELANCER1",
+      email: "optedin@example.com",
+      notifyOnCancellation: true,
+    };
+    const optedOut = {
+      id: "freelancer_2",
+      stellarAddress: "GFREELANCER2",
+      email: "optedout@example.com",
+      notifyOnCancellation: false,
+    };
+    db.job.findUnique.mockResolvedValue(job());
+    db.job.update.mockResolvedValue(job({ status: "CANCELLED" }));
+    db.proposal.findMany.mockResolvedValue([
+      { id: "prop_1", freelancerId: optedIn.id, freelancer: optedIn },
+      { id: "prop_2", freelancerId: optedOut.id, freelancer: optedOut },
+    ]);
+    db.proposal.updateMany.mockResolvedValue({ count: 2 });
+
+    const res = await cancel("job_1");
+
+    expect(res.status).toBe(200);
+    expect(db.notification.upsert).toHaveBeenCalledTimes(2);
+    expect(emailProvider.sent).toHaveLength(1);
+    expect(emailProvider.sent[0].to).toBe("optedin@example.com");
+  });
+
+  it("retries on a serialization conflict and still commits once", async () => {
+    db.job.findUnique.mockResolvedValue(job());
+    db.job.update.mockResolvedValue(job({ status: "CANCELLED" }));
+    db.proposal.updateMany.mockResolvedValue({ count: 0 });
+
+    let attempts = 0;
+    db.$transaction.mockImplementation((fn: (tx: typeof db) => Promise<unknown>) => {
+      attempts++;
+      if (attempts === 1) {
+        return Promise.reject(
+          Object.assign(new Error("could not serialize access due to read/write dependencies"), {
+            code: "P2034",
+          }),
+        );
+      }
+      return fn(db);
+    });
+
+    const res = await cancel("job_1");
+
+    expect(res.status).toBe(200);
+    expect(attempts).toBe(2);
+    expect(db.job.update).toHaveBeenCalledTimes(1);
+  });
+
+  it("propagates a proposal-rejection failure so the transaction aborts without notifications", async () => {
+    db.job.findUnique.mockResolvedValue(job());
+    db.job.update.mockResolvedValue(job({ status: "CANCELLED" }));
+    db.proposal.findMany.mockResolvedValue([
+      {
+        id: "prop_1",
+        freelancer: {
+          id: "freelancer_1",
+          stellarAddress: "GFREELANCER1",
+          email: "ada@example.com",
+          notifyOnCancellation: true,
+        },
+      },
+    ]);
+    db.proposal.updateMany.mockRejectedValue(new Error("db down"));
+
+    const res = await cancel("job_1");
+
+    expect(res.status).toBe(500);
+    expect(db.notification.upsert).not.toHaveBeenCalled();
+    expect(emailProvider.sent).toHaveLength(0);
   });
 
   it("is idempotent: cancelling an already-cancelled job returns it unchanged", async () => {
@@ -184,5 +339,6 @@ describe("POST /api/jobs/:id/cancel", () => {
     // A retried request must not write again or re-reject proposals.
     expect(db.job.update).not.toHaveBeenCalled();
     expect(db.proposal.updateMany).not.toHaveBeenCalled();
+    expect(db.notification.upsert).not.toHaveBeenCalled();
   });
 });
