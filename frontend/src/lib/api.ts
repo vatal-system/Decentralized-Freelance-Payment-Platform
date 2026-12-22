@@ -830,26 +830,130 @@ export async function cancelJob(jobId: string, token: string): Promise<JobApi> {
   return (await res.json()) as JobApi;
 }
 
+/** The API's maximum page size for `GET /api/jobs`. */
+export const USER_JOBS_PAGE_SIZE = 100;
+/**
+ * Safety bound on the pages fetched per role (100 x 50 = 5,000 jobs per role).
+ * The API is asked page by page using its own `hasMore` metadata, so a normal
+ * history stops at the last page; this cap only protects the browser from an
+ * unbounded loop if a server keeps reporting more pages.
+ */
+export const USER_JOBS_MAX_PAGES = 50;
+
+/** One role's full job history, with the server's total for that role. */
+export interface RoleJobsResult {
+  jobs: JobApi[];
+  /** Server-reported total for this role filter. */
+  total: number;
+  /** True when `USER_JOBS_MAX_PAGES` stopped paging before the final page. */
+  truncated: boolean;
+}
+
+/** Both roles' full job histories, kept separate for the activity summary. */
+export interface UserJobsByRoleResult {
+  asClient: RoleJobsResult;
+  asFreelancer: RoleJobsResult;
+}
+
+/** Fetch every page for one role filter, bounded by `USER_JOBS_MAX_PAGES`. */
+async function fetchAllRoleJobs(
+  role: "client" | "freelancer",
+  address: string,
+  signal?: AbortSignal,
+): Promise<RoleJobsResult> {
+  const jobs: JobApi[] = [];
+  let total = 0;
+  let page = 1;
+  let truncated = false;
+
+  for (;;) {
+    const result = await fetchJobsPage(
+      { [role]: address, page, limit: USER_JOBS_PAGE_SIZE },
+      signal,
+    );
+    jobs.push(...result.data);
+    total = Math.max(result.pagination.total, jobs.length);
+    const hasMore = result.pagination.hasMore || result.pagination.totalPages > page;
+    if (!hasMore || result.data.length === 0) break;
+    if (page >= USER_JOBS_MAX_PAGES) {
+      truncated = true;
+      break;
+    }
+    page += 1;
+  }
+
+  return { jobs, total, truncated };
+}
+
+/**
+ * Fetch all pages for both role filters without merging them.
+ *
+ * `Activity` needs the two lists separately for its role split; `Profile` and
+ * other history consumers use `fetchUserJobs` below. Both role histories are
+ * read in parallel, and each role walks the API's pagination metadata until
+ * the final page (or the bounded safety cap).
+ */
+export async function fetchUserJobsByRole(
+  address: string,
+  signal?: AbortSignal,
+): Promise<UserJobsByRoleResult> {
+  const [asClient, asFreelancer] = await Promise.all([
+    fetchAllRoleJobs("client", address, signal),
+    fetchAllRoleJobs("freelancer", address, signal),
+  ]);
+  return { asClient, asFreelancer };
+}
+
+/** Summary metadata attached to arrays returned by `fetchUserJobs`. */
+export interface UserJobsMeta {
+  /** Number of unique jobs loaded after merging both roles. */
+  loaded: number;
+  /** Server-reported total for the client filter. */
+  totalClient: number;
+  /** Server-reported total for the freelancer filter. */
+  totalFreelancer: number;
+  /** True when a role history hit `USER_JOBS_MAX_PAGES`. */
+  truncated: boolean;
+}
+
+type JobApiListWithMeta = JobApi[] & { meta?: UserJobsMeta };
+
+/** Return the pagination metadata attached to a `fetchUserJobs` result, if any. */
+export function getUserJobsMeta(jobs: JobApi[]): UserJobsMeta | null {
+  return (jobs as JobApiListWithMeta).meta ?? null;
+}
+
 /**
  * Every job an address took part in, as client or as freelancer.
  *
  * The API filters by one role at a time, so this asks for both and merges them:
  * a job where the same address is somehow both parties must not be listed twice.
+ * Every page of each role history is fetched through the pagination metadata so
+ * an address with more than 100 jobs per role still sees its complete history;
+ * `USER_JOBS_MAX_PAGES` bounds the work if the server misreports pagination.
  * Newest first, using `createdAt` when the API provided one.
  */
 export async function fetchUserJobs(
   address: string,
   signal?: AbortSignal,
 ): Promise<JobApi[]> {
-  const [asClient, asFreelancer] = await Promise.all([
-    fetchJobs({ client: address, limit: 100 }, signal),
-    fetchJobs({ freelancer: address, limit: 100 }, signal),
-  ]);
+  const { asClient, asFreelancer } = await fetchUserJobsByRole(address, signal);
   const byId = new Map<string, JobApi>();
-  for (const job of [...asClient, ...asFreelancer]) byId.set(job.id, job);
-  return [...byId.values()].sort((a, b) =>
+  for (const job of [...asClient.jobs, ...asFreelancer.jobs]) byId.set(job.id, job);
+  const merged: JobApiListWithMeta = [...byId.values()].sort((a, b) =>
     (b.createdAt ?? "").localeCompare(a.createdAt ?? ""),
   );
+  // Non-enumerable so code that copies or serializes the array sees only jobs.
+  Object.defineProperty(merged, "meta", {
+    value: {
+      loaded: merged.length,
+      totalClient: asClient.total,
+      totalFreelancer: asFreelancer.total,
+      truncated: asClient.truncated || asFreelancer.truncated,
+    } satisfies UserJobsMeta,
+    enumerable: false,
+  });
+  return merged;
 }
 
 /** A single rating an address received, with the job it refers to. */

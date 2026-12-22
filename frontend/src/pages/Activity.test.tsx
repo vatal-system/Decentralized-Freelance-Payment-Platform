@@ -18,7 +18,7 @@ const h = vi.hoisted(() => ({
     connect: vi.fn(async () => "GCLIENT"),
     disconnect: vi.fn(),
   },
-  fetchJobs: vi.fn(),
+  fetchUserJobsByRole: vi.fn(),
   // Fiat estimates read an external price feed (#76); this is what it returned.
   rates: {} as Record<string, number>,
 }));
@@ -29,10 +29,10 @@ vi.mock("../lib/prices", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/prices")>()),
   getFiatRates: async () => h.rates,
 }));
-vi.mock("../lib/api", () => ({ fetchJobs: h.fetchJobs }));
+vi.mock("../lib/api", () => ({ fetchUserJobsByRole: h.fetchUserJobsByRole }));
 
 import Activity from "./Activity";
-import type { JobApi, JobListQuery } from "../lib/api";
+import type { JobApi, UserJobsByRoleResult } from "../lib/api";
 
 const WALLET = "GCLIENT00000000000000000000000000000000000000000000000000";
 
@@ -48,16 +48,42 @@ function job(overrides: Partial<JobApi> = {}): JobApi {
   };
 }
 
-/** Answer each `/api/jobs` call from the role it filtered on. */
-function respondByRole({ asClient = [], asFreelancer = [] }: { asClient?: JobApi[]; asFreelancer?: JobApi[] }) {
-  h.fetchJobs.mockImplementation(async (query: JobListQuery = {}) =>
-    query.client ? asClient : asFreelancer,
-  );
+function roleResult(jobs: JobApi[] = [], overrides: Partial<UserJobsByRoleResult["asClient"]> = {}) {
+  return { jobs, total: jobs.length, truncated: false, ...overrides };
+}
+
+/** Answer the two-role history read with the given role lists. */
+function respondByRole({
+  asClient = [],
+  asFreelancer = [],
+  asClientTotal = asClient.length,
+  asFreelancerTotal = asFreelancer.length,
+  truncated = false,
+}: {
+  asClient?: JobApi[];
+  asFreelancer?: JobApi[];
+  asClientTotal?: number;
+  asFreelancerTotal?: number;
+  truncated?: boolean;
+}) {
+  h.fetchUserJobsByRole.mockResolvedValue({
+    asClient: roleResult(asClient, {
+      total: asClientTotal,
+      truncated,
+    }),
+    asFreelancer: roleResult(asFreelancer, {
+      total: asFreelancerTotal,
+      truncated,
+    }),
+  });
 }
 
 beforeEach(() => {
-  h.fetchJobs.mockReset();
-  h.fetchJobs.mockResolvedValue([]);
+  h.fetchUserJobsByRole.mockReset();
+  h.fetchUserJobsByRole.mockResolvedValue({
+    asClient: roleResult(),
+    asFreelancer: roleResult(),
+  });
   h.wallet.publicKey = null;
   h.wallet.connecting = false;
   h.wallet.error = null;
@@ -72,7 +98,7 @@ describe("Activity without a wallet", () => {
     render(<Activity />);
 
     expect(screen.getByRole("button", { name: "Connect your wallet" })).toBeTruthy();
-    expect(h.fetchJobs).not.toHaveBeenCalled();
+    expect(h.fetchUserJobsByRole).not.toHaveBeenCalled();
   });
 
   it("connects on request", async () => {
@@ -94,20 +120,17 @@ describe("Activity without a wallet", () => {
 });
 
 describe("Activity reads", () => {
-  it("asks for the connected address once per role", async () => {
+  it("asks for the connected address once for both role histories", async () => {
     h.wallet.publicKey = WALLET;
     render(<Activity />);
 
-    await waitFor(() => expect(h.fetchJobs).toHaveBeenCalledTimes(2));
-    expect(h.fetchJobs.mock.calls.map(([query]) => query)).toEqual([
-      { client: WALLET, limit: 100 },
-      { freelancer: WALLET, limit: 100 },
-    ]);
+    await waitFor(() => expect(h.fetchUserJobsByRole).toHaveBeenCalledTimes(1));
+    expect(h.fetchUserJobsByRole.mock.calls[0][0]).toBe(WALLET);
   });
 
   it("shows a loading state before the reads resolve", async () => {
     h.wallet.publicKey = WALLET;
-    h.fetchJobs.mockImplementation(() => new Promise(() => {}));
+    h.fetchUserJobsByRole.mockImplementation(() => new Promise(() => {}));
     render(<Activity />);
 
     expect(screen.getByText("Loading activity…")).toBeTruthy();
@@ -115,7 +138,7 @@ describe("Activity reads", () => {
 
   it("surfaces a failed read", async () => {
     h.wallet.publicKey = WALLET;
-    h.fetchJobs.mockRejectedValue(new Error("Could not load jobs (HTTP 500)"));
+    h.fetchUserJobsByRole.mockRejectedValue(new Error("Could not load jobs (HTTP 500)"));
     render(<Activity />);
 
     await waitFor(() =>
@@ -126,12 +149,12 @@ describe("Activity reads", () => {
   it("does not read the API after the wallet disconnects", async () => {
     h.wallet.publicKey = WALLET;
     const { rerender } = render(<Activity />);
-    await waitFor(() => expect(h.fetchJobs).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(h.fetchUserJobsByRole).toHaveBeenCalledTimes(1));
 
     h.wallet.publicKey = null;
     rerender(<Activity />);
 
-    expect(h.fetchJobs).toHaveBeenCalledTimes(2);
+    expect(h.fetchUserJobsByRole).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: "Connect your wallet" })).toBeTruthy();
   });
 });
@@ -211,6 +234,43 @@ describe("Activity summary", () => {
 
     await waitFor(() => expect(screen.getByText(/as client/)).toBeTruthy());
     expect(screen.getByText(/as client/).textContent).toContain("2 as client · 1 as freelancer");
+  });
+
+  it("includes jobs beyond 100 per role and shows the loaded/total indicator", async () => {
+    h.wallet.publicKey = WALLET;
+    const clientJobs = Array.from({ length: 120 }, (_, i) =>
+      job({
+        id: `client-${i}`,
+        status: "ACTIVE",
+        milestones: [{ amount: "0.1", status: "RELEASED" }],
+      }),
+    );
+    respondByRole({ asClient: clientJobs });
+    render(<Activity />);
+
+    await waitFor(() => expect(screen.getByText("Total jobs")).toBeTruthy());
+    const stat = (label: string) =>
+      screen.getByText(label).previousElementSibling?.textContent;
+    expect(stat("Total jobs")).toBe("120");
+    // 120 x 0.1 XLM = 12 XLM, computed in exact base units (not 11.999...).
+    expect(screen.getByText("12 XLM")).toBeTruthy();
+    expect(
+      screen.getByText(/Showing all 120 job\(s\) across both roles/),
+    ).toBeTruthy();
+  });
+
+  it("warns when a role history was capped by the safety limit", async () => {
+    h.wallet.publicKey = WALLET;
+    respondByRole({
+      asClient: [job({ id: "c1" })],
+      asClientTotal: 5001,
+      truncated: true,
+    });
+    render(<Activity />);
+
+    await waitFor(() =>
+      expect(screen.getByText(/Showing the most recent 1 of 5001 client jobs/)).toBeTruthy(),
+    );
   });
 
   it("says so when the address has no jobs", async () => {

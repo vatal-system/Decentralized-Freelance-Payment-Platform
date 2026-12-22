@@ -10,8 +10,10 @@
  *   a public view. It is simulated from the read-only source, so it renders for
  *   an unconnected visitor too (issue #108); the job history, rating list and
  *   transaction history come from the backend API.
- * - Job rows are merged from the client and freelancer filters (`fetchUserJobs`)
- *   and deduplicated by job id, so an address that is both parties sees one row.
+ * - Job rows are merged from the client and freelancer filters (`fetchUserJobs`),
+ *   which walks every API page with a bounded safety cap, and deduplicated by
+ *   job id, so an address that is both parties sees one row and a history over
+ *   100 jobs per role is not silently truncated.
  * - The transaction history is derived from indexed events, so it is the one
  *   place a client sees a consolidated record of what happened on-chain rather
  *   than one action at a time.
@@ -308,6 +310,14 @@ export default function Profile() {
   // so large u64/i128 totals never lose precision via Number() (#526).
   const average = formatReputationAverage(reputation, 2);
 
+  // `fetchUserJobs` attaches the server totals; plain arrays (e.g. in tests)
+  // simply have no metadata and still render a loaded count.
+  const jobMeta = (
+    jobs as (JobApi[] & {
+      meta?: { totalClient: number; totalFreelancer: number; truncated: boolean };
+    }) | null
+  )?.meta;
+
   const emailIsVerified = Boolean(emailVerifiedAt);
 
   return (
@@ -360,6 +370,13 @@ export default function Profile() {
         {jobs === null && <p>Loading jobs…</p>}
         {jobs !== null && jobs.length === 0 && !historyError && (
           <p className="muted">No jobs yet.</p>
+        )}
+        {jobs !== null && jobs.length > 0 && (
+          <p className="muted">
+            {jobMeta?.truncated
+              ? `Showing ${jobs.length} jobs (older jobs not loaded; server reports ${jobMeta.totalClient + jobMeta.totalFreelancer} role records).`
+              : `Showing all ${jobs.length} job(s).`}
+          </p>
         )}
         {jobs !== null && jobs.length > 0 && (
           <ul className="job-list">

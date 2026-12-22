@@ -19,6 +19,10 @@ import {
   fetchTransactions,
   fetchUnreadCounts,
   fetchUserJobs,
+  fetchUserJobsByRole,
+  getUserJobsMeta,
+  USER_JOBS_MAX_PAGES,
+  USER_JOBS_PAGE_SIZE,
   linkDisputeId,
   requestDisputeResolve,
   markMessagesRead,
@@ -153,6 +157,177 @@ describe("fetchUserJobs", () => {
     const jobs = await fetchUserJobs("GADDR");
 
     expect(jobs.map((j) => j.id)).toEqual(["new", "old"]);
+  });
+
+  it("fetches every page for both roles and reports server totals", async () => {
+    // Client has 220 jobs over 3 pages (100 + 100 + 20); freelancer has one
+    // page containing a job already seen as client plus one unique job.
+    const clientPages = [
+      Array.from({ length: USER_JOBS_PAGE_SIZE }, (_, i) =>
+        jobRow(`client-${i}`, { createdAt: `2026-01-${String(i % 28 + 1).padStart(2, "0")}` }),
+      ),
+      Array.from({ length: USER_JOBS_PAGE_SIZE }, (_, i) =>
+        jobRow(`client-${USER_JOBS_PAGE_SIZE + i}`, { createdAt: "2025-12-01" }),
+      ),
+      Array.from({ length: 20 }, (_, i) =>
+        jobRow(`client-${2 * USER_JOBS_PAGE_SIZE + i}`, { createdAt: "2025-11-01" }),
+      ),
+    ];
+    const shared = clientPages[0][0];
+    const freelancerPage = [
+      shared,
+      jobRow("freelancer-only", { createdAt: "2026-06-01", freelancer: { stellarAddress: "GADDR" } }),
+    ];
+
+    const fetchMock = vi.fn(async (url: string) => {
+      const params = new URL(url, "http://localhost").searchParams;
+      const page = Number(params.get("page") ?? "1");
+      if (params.get("client")) {
+        const data = clientPages[page - 1] ?? [];
+        return new Response(
+          JSON.stringify({
+            data,
+            pagination: {
+              total: 220,
+              page,
+              limit: USER_JOBS_PAGE_SIZE,
+              totalPages: 3,
+              hasMore: page < 3,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          data: freelancerPage,
+          pagination: {
+            total: 2,
+            page,
+            limit: USER_JOBS_PAGE_SIZE,
+            totalPages: 1,
+            hasMore: false,
+          },
+        }),
+        { status: 200 },
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const jobs = await fetchUserJobs("GADDR");
+
+    // 3 client pages + 1 freelancer page.
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    // 220 client + 1 unique freelancer, with the shared job listed once.
+    expect(jobs).toHaveLength(221);
+    expect(jobs.filter((j) => j.id === shared.id)).toHaveLength(1);
+    expect(jobs[0].id).toBe("freelancer-only");
+    const meta = getUserJobsMeta(jobs);
+    expect(meta).toEqual({
+      loaded: 221,
+      totalClient: 220,
+      totalFreelancer: 2,
+      truncated: false,
+    });
+  });
+
+  it("deduplicates a job that appears on multiple pages or in both roles", async () => {
+    const duplicated = jobRow("dup", { createdAt: "2026-03-01" });
+    const fetchMock = vi.fn(async (url: string) => {
+      const params = new URL(url, "http://localhost").searchParams;
+      const page = Number(params.get("page") ?? "1");
+      const isClient = Boolean(params.get("client"));
+      if (isClient) {
+        return new Response(
+          JSON.stringify({
+            data: page === 1 ? [duplicated, jobRow("c-1")] : [duplicated, jobRow("c-2")],
+            pagination: { total: 4, page, limit: 2, totalPages: 2, hasMore: page < 2 },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          data: [duplicated],
+          pagination: { total: 1, page, limit: 2, totalPages: 1, hasMore: false },
+        }),
+        { status: 200 },
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const jobs = await fetchUserJobs("GADDR");
+
+    expect(jobs.map((j) => j.id).sort()).toEqual(["c-1", "c-2", "dup"]);
+    expect(getUserJobsMeta(jobs)?.loaded).toBe(3);
+  });
+
+  it("stops at the bounded safety cap and marks the result truncated", async () => {
+    const totalPages = USER_JOBS_MAX_PAGES + 1;
+    const total = totalPages * USER_JOBS_PAGE_SIZE;
+    const fetchMock = vi.fn(async (url: string) => {
+      const params = new URL(url, "http://localhost").searchParams;
+      const page = Number(params.get("page") ?? "1");
+      if (!params.get("client")) {
+        return new Response(
+          JSON.stringify({
+            data: [],
+            pagination: { total: 0, page, limit: USER_JOBS_PAGE_SIZE, totalPages: 0, hasMore: false },
+          }),
+          { status: 200 },
+        );
+      }
+      const data = Array.from({ length: USER_JOBS_PAGE_SIZE }, (_, i) =>
+        jobRow(`p${page}-${i}`),
+      );
+      return new Response(
+        JSON.stringify({
+          data,
+          pagination: {
+            total,
+            page,
+            limit: USER_JOBS_PAGE_SIZE,
+            totalPages,
+            hasMore: page < totalPages,
+          },
+        }),
+        { status: 200 },
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const jobs = await fetchUserJobs("GADDR");
+
+    expect(jobs).toHaveLength(USER_JOBS_MAX_PAGES * USER_JOBS_PAGE_SIZE);
+    expect(getUserJobsMeta(jobs)).toMatchObject({ truncated: true, totalClient: total });
+    expect(fetchMock).toHaveBeenCalledTimes(USER_JOBS_MAX_PAGES + 1);
+  });
+
+  it("returns separate role histories with exact server totals", async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      const params = new URL(url, "http://localhost").searchParams;
+      return new Response(
+        JSON.stringify({
+          data: [jobRow(params.get("client") ? "c" : "f")],
+          pagination: {
+            total: params.get("client") ? 150 : 30,
+            page: 1,
+            limit: USER_JOBS_PAGE_SIZE,
+            totalPages: 1,
+            hasMore: false,
+          },
+        }),
+        { status: 200 },
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await fetchUserJobsByRole("GADDR");
+
+    expect(result.asClient.total).toBe(150);
+    expect(result.asFreelancer.total).toBe(30);
+    expect(result.asClient.jobs.map((j) => j.id)).toEqual(["c"]);
+    expect(result.asFreelancer.jobs.map((j) => j.id)).toEqual(["f"]);
   });
 });
 

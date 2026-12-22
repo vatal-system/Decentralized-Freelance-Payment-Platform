@@ -18,21 +18,19 @@
  * Contributor Notes:
  * - Totals are per asset and shown as exact decimal strings — never added
  *   together across assets, and never summed as floats (see lib/activity.ts).
- * - The two reads are capped at `PAGE_SIZE` jobs *each*, the API's maximum, so
- *   an address in more than 100 jobs per role sees totals for its most recent
- *   jobs only. The cap is stated on screen rather than silently truncating.
+ * - Both role histories are fetched through every API page with a bounded
+ *   safety cap (`fetchUserJobsByRole`), so an address with more than 100 jobs
+ *   per role still gets complete totals. A loaded/total indicator states how
+ *   many jobs were included and warns if the safety cap was ever reached.
  */
 
 import { useEffect, useState } from "react";
 import Layout from "../components/Layout";
 import AddressField from "../components/AddressField";
 import FiatEstimate from "../components/FiatEstimate";
-import { fetchJobs } from "../lib/api";
+import { fetchUserJobsByRole, type UserJobsByRoleResult } from "../lib/api";
 import { summarizeActivity, type ActivitySummary } from "../lib/activity";
 import { useWallet } from "../hooks/wallet-context";
-
-/** The API's maximum page size; one read per role, so 100 jobs per role. */
-const PAGE_SIZE = 100;
 
 function Totals({ label, totals }: { label: string; totals: ActivitySummary["released"] }) {
   return (
@@ -55,12 +53,14 @@ function Totals({ label, totals }: { label: string; totals: ActivitySummary["rel
 export default function Activity() {
   const { publicKey, connecting, connect, error: walletError } = useWallet();
   const [summary, setSummary] = useState<ActivitySummary | null>(null);
+  const [roles, setRoles] = useState<UserJobsByRoleResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!publicKey) {
       setSummary(null);
+      setRoles(null);
       return;
     }
     const controller = new AbortController();
@@ -69,11 +69,14 @@ export default function Activity() {
 
     void (async () => {
       try {
-        const [asClient, asFreelancer] = await Promise.all([
-          fetchJobs({ client: publicKey, limit: PAGE_SIZE }, controller.signal),
-          fetchJobs({ freelancer: publicKey, limit: PAGE_SIZE }, controller.signal),
-        ]);
-        setSummary(summarizeActivity({ asClient, asFreelancer }));
+        const result = await fetchUserJobsByRole(publicKey, controller.signal);
+        setRoles(result);
+        setSummary(
+          summarizeActivity({
+            asClient: result.asClient.jobs,
+            asFreelancer: result.asFreelancer.jobs,
+          }),
+        );
       } catch (e) {
         // Ignore an abort from a superseded run (e.g. the wallet changed).
         if (e instanceof DOMException && e.name === "AbortError") return;
@@ -142,6 +145,25 @@ export default function Activity() {
             cover both roles — what you have paid out and what you have earned. Amounts are per
             asset and are not converted.
           </p>
+
+          {roles && (
+            <p className="muted">
+              {roles.asClient.truncated || roles.asFreelancer.truncated ? (
+                <>
+                  Showing the most recent {roles.asClient.jobs.length} of {roles.asClient.total}{" "}
+                  client jobs and {roles.asFreelancer.jobs.length} of {roles.asFreelancer.total}{" "}
+                  freelancer jobs. Older jobs beyond the safety limit are not included in these
+                  totals.
+                </>
+              ) : (
+                <>
+                  Showing all {summary.totalJobs} job(s) across both roles (client:{" "}
+                  {roles.asClient.jobs.length} of {roles.asClient.total}, freelancer:{" "}
+                  {roles.asFreelancer.jobs.length} of {roles.asFreelancer.total}).
+                </>
+              )}
+            </p>
+          )}
         </>
       )}
 

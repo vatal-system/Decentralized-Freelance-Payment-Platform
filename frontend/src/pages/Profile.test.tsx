@@ -378,6 +378,17 @@ describe("Profile job history (#69)", () => {
     expect(h.api.fetchUserJobs).toHaveBeenCalledWith(ADDRESS);
   });
 
+  it("shows the loaded job count for a history over 100 jobs", async () => {
+    h.api.fetchUserJobs.mockResolvedValue(
+      Array.from({ length: 120 }, (_, i) => job({ id: `job-${i}`, title: `Job ${i}` })),
+    );
+
+    render(<Profile />);
+
+    expect(await screen.findByText("Showing all 120 job(s).")).toBeTruthy();
+    expect(h.api.fetchUserJobs).toHaveBeenCalledWith(ADDRESS);
+  });
+
   it("shows an empty state when the address has no jobs", async () => {
     render(<Profile />);
 
