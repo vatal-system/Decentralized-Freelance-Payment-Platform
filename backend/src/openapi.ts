@@ -38,6 +38,7 @@ import {
   deliverableUploadSchema,
   createJobSchema,
   createProposalSchema,
+  ratingsQuerySchema,
   savedJobsQuerySchema,
   transactionHistoryQuerySchema,
   updateJobSchema,
@@ -1772,9 +1773,42 @@ registry.registerPath({
   path: "/api/reputation/{address}/ratings",
   tags: ["Reputation"],
   summary: "List ratings received by address",
-  request: { params: z.object({ address: z.string() }) },
+  description:
+    "Cursor-paginated list of confirmed ratings received, newest first. Each row " +
+    "contains only the public rater address and the minimal job summary.",
+  request: {
+    params: z.object({ address: z.string() }),
+    query: ratingsQuerySchema,
+  },
   responses: {
-    200: json(z.array(rating), "List of ratings"),
+    200: json(
+      z.object({
+        data: z.array(
+          z.object({
+            id: z.string(),
+            score: z.number().int().min(1).max(5),
+            comment: z.string().nullable(),
+            createdAt: z.string().datetime(),
+            job: z
+              .object({
+                id: z.string(),
+                title: z.string(),
+                escrowId: z.union([z.string(), z.number()]).nullable(),
+                status: z.string(),
+              })
+              .nullable(),
+            rater: z.object({ stellarAddress: z.string() }).nullable(),
+          }),
+        ),
+        pagination: z.object({
+          limit: z.number().int(),
+          total: z.number().int(),
+          nextCursor: z.string().nullable(),
+        }),
+      }),
+      "A page of ratings with total count and next cursor",
+    ),
+    400: errors[400],
   },
 });
 

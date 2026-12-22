@@ -863,22 +863,44 @@ export interface ReceivedRatingApi {
   rater?: { stellarAddress: string } | null;
 }
 
+/** One page of ratings received, with the server's total and next cursor. */
+export interface ReceivedRatingsPage {
+  data: ReceivedRatingApi[];
+  pagination: {
+    limit: number;
+    total: number;
+    nextCursor: string | null;
+  };
+}
+
+export interface RatingsQuery {
+  cursor?: string;
+  limit?: number;
+  signal?: AbortSignal;
+}
+
 /**
  * The individual ratings an address received, newest first (issue #69).
  *
  * `GET /api/reputation/:address` only returns the aggregate; this is the detail
- * behind it — score, job and date per rating.
+ * behind it — score, job and date per rating. The endpoint is cursor-paginated
+ * (issue #450): pass `cursor` from the previous page's `nextCursor` to load
+ * older ratings.
  */
 export async function fetchRatingsReceived(
   address: string,
-  signal?: AbortSignal,
-): Promise<ReceivedRatingApi[]> {
+  query: RatingsQuery = {},
+): Promise<ReceivedRatingsPage> {
+  const params = new URLSearchParams();
+  if (query.cursor) params.set("cursor", query.cursor);
+  if (query.limit !== undefined) params.set("limit", String(query.limit));
+  const qs = params.toString();
   const res = await apiFetch(
-    `${API_BASE_URL}/api/reputation/${encodeURIComponent(address)}/ratings`,
-    { signal },
+    `${API_BASE_URL}/api/reputation/${encodeURIComponent(address)}/ratings${qs ? `?${qs}` : ""}`,
+    { signal: query.signal },
   );
   if (!res.ok) throw await parseApiError(res, `Could not load ratings (HTTP ${res.status})`);
-  return (await res.json()) as ReceivedRatingApi[];
+  return (await res.json()) as ReceivedRatingsPage;
 }
 
 /**

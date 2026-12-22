@@ -39,6 +39,7 @@ const h = vi.hoisted(() => ({
     create: vi.fn(),
     update: vi.fn(),
     findMany: vi.fn(),
+    count: vi.fn(),
   },
   getTransaction: vi.fn(),
 }));
@@ -104,12 +105,15 @@ beforeEach(() => {
     h.rating.create,
     h.rating.update,
     h.rating.findMany,
+    h.rating.count,
     h.getTransaction,
   ]) {
     fn.mockReset();
   }
   // Default: no existing rating.
   h.rating.findUnique.mockResolvedValue(null);
+  h.rating.findMany.mockResolvedValue([]);
+  h.rating.count.mockResolvedValue(0);
 });
 
 async function tokenFor(address: string): Promise<string> {
@@ -465,6 +469,108 @@ describe("GET /api/reputation/:address — weighted aggregate", () => {
         where: { ratee: { stellarAddress: RATEE }, status: "CONFIRMED" },
       }),
     );
+  });
+});
+
+describe("GET /api/reputation/:address/ratings — cursor pagination (#450)", () => {
+  const ratingRow = (id: string, score = 5) => ({
+    id,
+    score,
+    comment: null,
+    createdAt: new Date("2026-01-03T00:00:00.000Z"),
+    job: { id: `job_${id}`, title: "Landing page redesign", escrowId: 7n, status: "COMPLETED" },
+    rater: { stellarAddress: RATER },
+  });
+
+  it("returns a page envelope with total and nextCursor", async () => {
+    h.rating.findMany.mockResolvedValue([ratingRow("r1"), ratingRow("r2"), ratingRow("r3")]);
+    h.rating.count.mockResolvedValue(5);
+
+    const res = await fetch(`${baseUrl}/api/reputation/${RATEE}/ratings?limit=2`);
+    const body = (await res.json()) as {
+      data: Array<Record<string, unknown>>;
+      pagination: { limit: number; total: number; nextCursor: string | null };
+    };
+
+    expect(res.status).toBe(200);
+    expect(body.data.map((row) => row.id)).toEqual(["r1", "r2"]);
+    expect(body.pagination).toEqual({ limit: 2, total: 5, nextCursor: "r2" });
+    expect(h.rating.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        take: 3,
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        where: { ratee: { stellarAddress: RATEE }, status: "CONFIRMED" },
+      }),
+    );
+    // No cursor on the first page.
+    expect(h.rating.findMany.mock.calls[0][0]).not.toHaveProperty("cursor");
+  });
+
+  it("uses the cursor to fetch the next page and returns null nextCursor at the end", async () => {
+    h.rating.findMany.mockResolvedValue([ratingRow("r4")]);
+    h.rating.count.mockResolvedValue(4);
+
+    const res = await fetch(
+      `${baseUrl}/api/reputation/${RATEE}/ratings?limit=2&cursor=r3`,
+    );
+    const body = (await res.json()) as {
+      data: Array<{ id: string }>;
+      pagination: { limit: number; total: number; nextCursor: string | null };
+    };
+
+    expect(res.status).toBe(200);
+    expect(body.data.map((row) => row.id)).toEqual(["r4"]);
+    expect(body.pagination).toEqual({ limit: 2, total: 4, nextCursor: null });
+    expect(h.rating.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ cursor: { id: "r3" }, skip: 1, take: 3 }),
+    );
+  });
+
+  it("caps limit safely and rejects requests over the maximum", async () => {
+    const res = await fetch(`${baseUrl}/api/reputation/${RATEE}/ratings?limit=101`);
+    expect(res.status).toBe(400);
+    expect(h.rating.findMany).not.toHaveBeenCalled();
+  });
+
+  it("returns an empty page for an address with no ratings", async () => {
+    h.rating.findMany.mockResolvedValue([]);
+    h.rating.count.mockResolvedValue(0);
+
+    const res = await fetch(`${baseUrl}/api/reputation/${RATEE}/ratings`);
+    const body = (await res.json()) as Record<string, unknown>;
+
+    expect(res.status).toBe(200);
+    expect(body).toEqual({
+      data: [],
+      pagination: { limit: 20, total: 0, nextCursor: null },
+    });
+  });
+
+  it("selects only public rater and minimal job fields", async () => {
+    h.rating.findMany.mockResolvedValue([
+      {
+        id: "r1",
+        score: 5,
+        comment: null,
+        createdAt: new Date("2026-01-03T00:00:00.000Z"),
+        job: { id: "job_1", title: "Redesign", escrowId: 7n, status: "COMPLETED" },
+        rater: { stellarAddress: RATER },
+      },
+    ]);
+    h.rating.count.mockResolvedValue(1);
+
+    const res = await fetch(`${baseUrl}/api/reputation/${RATEE}/ratings`);
+    const body = (await res.json()) as { data: Array<Record<string, unknown>> };
+    const select = h.rating.findMany.mock.calls[0][0].select;
+
+    expect(Object.keys(select).sort()).toEqual(["comment", "createdAt", "id", "job", "rater", "score"]);
+    expect(select.rater).toEqual({ select: { stellarAddress: true } });
+    expect(select.job).toEqual({
+      select: { id: true, title: true, escrowId: true, status: true },
+    });
+    expect(body.data[0]).not.toHaveProperty("raterId");
+    expect(body.data[0]).not.toHaveProperty("rateeId");
+    expect(body.data[0]).not.toHaveProperty("txHash");
   });
 });
 

@@ -14,6 +14,7 @@ import { config } from "../config";
 import { buildReputationSubmitArgs } from "../lib/scval";
 import { isValidStellarAddress } from "../lib/stellarAddress";
 import { sanitizedTextSchema } from "../lib/sanitizeSchema";
+import { ratingsQuerySchema } from "../lib/schemas";
 import { REPUTATION_ERROR_MESSAGES } from "../lib/contractErrors";
 import { buildTx, sorobanServer } from "../lib/soroban";
 import { computeWeightedAggregate } from "../lib/reputation";
@@ -247,23 +248,48 @@ reputationRouter.post("/reject", requireAuth, validate(rejectRatingSchema), asyn
 //
 // The aggregate above answers "how good is this address"; a profile that lets a
 // client judge a freelancer also needs the history behind it (issue #69). One
-// row per rating received, newest first, each joined to the job it came from so
-// the client can open the work it refers to.
+// row per rating received, newest first, each joined to the minimal job summary
+// and the public rater address (issue #450). Cursor pagination (`cursor` +
+// `limit`) keeps older ratings reachable without loading the whole history.
 reputationRouter.get("/:address/ratings", async (req, res, next) => {
   try {
-    const ratings = await prisma.rating.findMany({
-      where: {
-        ratee: { stellarAddress: req.params.address },
-        status: "CONFIRMED",
-      },
-      include: {
-        job: { select: { id: true, title: true, escrowId: true, status: true } },
-        rater: { select: { stellarAddress: true } },
-      },
-      orderBy: { createdAt: "desc" },
-      take: 100,
+    const parsed = ratingsQuerySchema.safeParse(req.query);
+    if (!parsed.success) {
+      throw new AppError(400, parsed.error.issues.map((issue) => issue.message).join(", "));
+    }
+    const { cursor, limit } = parsed.data;
+
+    const where = {
+      ratee: { stellarAddress: req.params.address },
+      status: "CONFIRMED" as const,
+    };
+
+    const [rows, total] = await Promise.all([
+      prisma.rating.findMany({
+        where,
+        select: {
+          id: true,
+          score: true,
+          comment: true,
+          createdAt: true,
+          job: { select: { id: true, title: true, escrowId: true, status: true } },
+          rater: { select: { stellarAddress: true } },
+        },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: limit + 1,
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      }),
+      prisma.rating.count({ where }),
+    ]);
+
+    const hasMore = rows.length > limit;
+    const data = hasMore ? rows.slice(0, limit) : rows;
+    const nextCursor = hasMore ? data[data.length - 1].id : null;
+
+    res.json({
+      data,
+      pagination: { limit, total, nextCursor },
     });
-    res.json(ratings);
   } catch (err) {
     next(err);
   }

@@ -47,7 +47,10 @@ vi.mock("../lib/api", () => ({
   // Profile now loads the viewed address's history and ratings (#69, #72), and
   // Dashboard loads the connected wallet's milestone reminders (#74).
   fetchUserJobs: vi.fn(async () => []),
-  fetchRatingsReceived: vi.fn(async () => []),
+  fetchRatingsReceived: vi.fn(async () => ({
+    data: [],
+    pagination: { limit: 20, total: 0, nextCursor: null },
+  })),
   fetchTransactions: vi.fn(async () => ({
     data: [],
     pagination: { page: 1, limit: 20, total: 0, totalPages: 0 },

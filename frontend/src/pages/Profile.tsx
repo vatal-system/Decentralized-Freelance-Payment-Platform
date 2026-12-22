@@ -66,6 +66,9 @@ export default function Profile() {
   // `null` means "not loaded yet"; an empty array means "loaded, nothing there".
   const [jobs, setJobs] = useState<JobApi[] | null>(null);
   const [ratings, setRatings] = useState<ReceivedRatingApi[] | null>(null);
+  const [ratingsNextCursor, setRatingsNextCursor] = useState<string | null>(null);
+  const [ratingsTotal, setRatingsTotal] = useState<number | null>(null);
+  const [ratingsLoadingMore, setRatingsLoadingMore] = useState(false);
   const [transactions, setTransactions] = useState<TransactionApi[] | null>(null);
   const [transactionPagination, setTransactionPagination] =
     useState<TransactionHistoryApi["pagination"] | null>(null);
@@ -132,18 +135,15 @@ export default function Profile() {
     let cancelled = false;
     setHistoryError(null);
     setJobs(null);
-    setRatings(null);
     setTransactions(null);
     setTransactionPagination(null);
     void Promise.all([
       fetchUserJobs(address),
-      fetchRatingsReceived(address),
       fetchTransactions(address, transactionPage),
     ])
-      .then(([jobRows, ratingRows, history]) => {
+      .then(([jobRows, history]) => {
         if (cancelled) return;
         setJobs(jobRows);
-        setRatings(ratingRows);
         setTransactions(history.data);
         setTransactionPagination(history.pagination);
       })
@@ -152,7 +152,6 @@ export default function Profile() {
         setHistoryError(err instanceof Error ? err.message : String(err));
         // Distinguish "could not load" from "nothing to show".
         setJobs([]);
-        setRatings([]);
         setTransactions([]);
         setTransactionPagination(null);
       });
@@ -160,6 +159,48 @@ export default function Profile() {
       cancelled = true;
     };
   }, [address, transactionPage]);
+
+  // Ratings are cursor-paginated (#450): load the first page when the address
+  // changes, then append older pages on demand with the returned cursor.
+  useEffect(() => {
+    if (!address) return;
+    let cancelled = false;
+    setRatings(null);
+    setRatingsNextCursor(null);
+    setRatingsTotal(null);
+    void fetchRatingsReceived(address)
+      .then((page) => {
+        if (cancelled) return;
+        setRatings(page.data);
+        setRatingsNextCursor(page.pagination.nextCursor);
+        setRatingsTotal(page.pagination.total);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setHistoryError(err instanceof Error ? err.message : String(err));
+        setRatings([]);
+        setRatingsNextCursor(null);
+        setRatingsTotal(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [address]);
+
+  async function handleLoadMoreRatings() {
+    if (!address || !ratingsNextCursor || ratingsLoadingMore) return;
+    setRatingsLoadingMore(true);
+    try {
+      const page = await fetchRatingsReceived(address, { cursor: ratingsNextCursor });
+      setRatings((current) => [...(current ?? []), ...page.data]);
+      setRatingsNextCursor(page.pagination.nextCursor);
+      setRatingsTotal(page.pagination.total);
+    } catch (err) {
+      setHistoryError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRatingsLoadingMore(false);
+    }
+  }
 
   useEffect(() => {
     setTransactionPage(1);
@@ -355,6 +396,12 @@ export default function Profile() {
           <p className="muted">No ratings received yet.</p>
         )}
         {ratings !== null && ratings.length > 0 && (
+          <p className="muted">
+            Showing {ratings.length}
+            {ratingsTotal !== null ? ` of ${ratingsTotal}` : ""} rating(s).
+          </p>
+        )}
+        {ratings !== null && ratings.length > 0 && (
           <ul className="rating-list">
             {ratings.map((rating) => (
               <li key={rating.id}>
@@ -373,6 +420,15 @@ export default function Profile() {
               </li>
             ))}
           </ul>
+        )}
+        {ratings !== null && ratingsNextCursor && (
+          <button
+            type="button"
+            onClick={() => void handleLoadMoreRatings()}
+            disabled={ratingsLoadingMore}
+          >
+            {ratingsLoadingMore ? "Loading more ratings…" : "Load more ratings"}
+          </button>
         )}
       </section>
 

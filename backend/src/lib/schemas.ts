@@ -401,6 +401,12 @@ export const transactionHistoryQuerySchema = z.object({
   limit: z.coerce.number().int().positive().max(MAX_PAGE_SIZE).default(DEFAULT_PAGE_SIZE),
 });
 
+/** `GET /api/reputation/:address/ratings` pages with an opaque cursor and a bounded limit. */
+export const ratingsQuerySchema = z.object({
+  cursor: z.string().trim().min(1).optional(),
+  limit: z.coerce.number().int().positive().max(MAX_PAGE_SIZE).default(DEFAULT_PAGE_SIZE),
+});
+
 export const createProposalSchema = z.object({
   coverLetter: sanitizedTextSchema({ min: 5, max: MAX_COVER_LETTER_LENGTH }).optional(),
   proposedRate: amountSchema.optional(),

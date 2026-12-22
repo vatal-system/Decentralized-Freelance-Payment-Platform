@@ -366,27 +366,50 @@ describe("fetchRatingsReceived", () => {
     vi.unstubAllGlobals();
   });
 
-  it("requests the per-address ratings endpoint", async () => {
+  it("requests the per-address ratings endpoint and returns the page envelope", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
-        JSON.stringify([
-          {
-            id: "rating-1",
-            score: 5,
-            comment: null,
-            createdAt: "2026-01-03T00:00:00.000Z",
-            job: { id: "job-1", title: "Redesign", escrowId: "7", status: "COMPLETED" },
-          },
-        ]),
+        JSON.stringify({
+          data: [
+            {
+              id: "rating-1",
+              score: 5,
+              comment: null,
+              createdAt: "2026-01-03T00:00:00.000Z",
+              job: { id: "job-1", title: "Redesign", escrowId: "7", status: "COMPLETED" },
+            },
+          ],
+          pagination: { limit: 20, total: 1, nextCursor: null },
+        }),
         { status: 200 },
       ),
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const ratings = await fetchRatingsReceived("GADDR");
+    const page = await fetchRatingsReceived("GADDR");
 
-    expect(ratings[0].score).toBe(5);
+    expect(page.data[0].score).toBe(5);
+    expect(page.pagination).toEqual({ limit: 20, total: 1, nextCursor: null });
     expect(fetchMock.mock.calls[0][0]).toContain("/api/reputation/GADDR/ratings");
+  });
+
+  it("passes the cursor and limit query parameters", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          data: [],
+          pagination: { limit: 5, total: 10, nextCursor: null },
+        }),
+        { status: 200 },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await fetchRatingsReceived("GADDR", { cursor: "rating-5", limit: 5 });
+
+    expect(fetchMock.mock.calls[0][0]).toContain(
+      "/api/reputation/GADDR/ratings?cursor=rating-5&limit=5",
+    );
   });
 
   it("throws with the status when the API rejects the read", async () => {

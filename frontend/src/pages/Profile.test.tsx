@@ -80,6 +80,21 @@ function job(overrides: Partial<JobApi> = {}): JobApi {
   };
 }
 
+function ratingsPage(
+  data: ReceivedRatingApi[],
+  pagination: Partial<{ limit: number; total: number; nextCursor: string | null }> = {},
+) {
+  return {
+    data,
+    pagination: {
+      limit: 20,
+      total: data.length,
+      nextCursor: null,
+      ...pagination,
+    },
+  };
+}
+
 function rating(overrides: Partial<ReceivedRatingApi> = {}): ReceivedRatingApi {
   return {
     id: "rating-1",
@@ -118,7 +133,7 @@ beforeEach(() => {
   h.api.fetchUserJobs.mockReset();
   h.api.fetchUserJobs.mockResolvedValue([]);
   h.api.fetchRatingsReceived.mockReset();
-  h.api.fetchRatingsReceived.mockResolvedValue([]);
+  h.api.fetchRatingsReceived.mockResolvedValue(ratingsPage([]));
   h.api.fetchTransactions.mockReset();
   h.api.fetchTransactions.mockResolvedValue({
     data: [],
@@ -371,7 +386,7 @@ describe("Profile job history (#69)", () => {
 
   it("reports a failed history load instead of showing an empty list", async () => {
     h.api.fetchUserJobs.mockRejectedValue(new Error("Could not load jobs (HTTP 500)"));
-    h.api.fetchRatingsReceived.mockResolvedValue([]);
+    h.api.fetchRatingsReceived.mockResolvedValue(ratingsPage([]));
 
     render(<Profile />);
 
@@ -384,15 +399,17 @@ describe("Profile job history (#69)", () => {
 
 describe("Profile rating breakdown (#69)", () => {
   it("shows each rating's score, job and date", async () => {
-    h.api.fetchRatingsReceived.mockResolvedValue([
-      rating({ score: 5, createdAt: "2026-01-03T00:00:00.000Z", comment: "Great work" }),
-      rating({
-        id: "rating-2",
-        score: 3,
-        createdAt: "2026-02-04T00:00:00.000Z",
-        job: { id: "job-2", title: "Logo refresh", escrowId: null, status: "COMPLETED" },
-      }),
-    ]);
+    h.api.fetchRatingsReceived.mockResolvedValue(
+      ratingsPage([
+        rating({ score: 5, createdAt: "2026-01-03T00:00:00.000Z", comment: "Great work" }),
+        rating({
+          id: "rating-2",
+          score: 3,
+          createdAt: "2026-02-04T00:00:00.000Z",
+          job: { id: "job-2", title: "Logo refresh", escrowId: null, status: "COMPLETED" },
+        }),
+      ]),
+    );
 
     render(<Profile />);
 
@@ -410,6 +427,33 @@ describe("Profile rating breakdown (#69)", () => {
     ).toBeTruthy();
     expect(screen.getByText("“Great work”")).toBeTruthy();
     expect(h.api.fetchRatingsReceived).toHaveBeenCalledWith(ADDRESS);
+  });
+
+  it("loads older ratings beyond the first page with Load more (#450)", async () => {
+    h.api.fetchRatingsReceived.mockImplementation(
+      async (_address: string, query: { cursor?: string } = {}) => {
+        if (query.cursor === "rating-2") {
+          return ratingsPage([rating({ id: "rating-3", score: 4 })], { total: 3 });
+        }
+        return ratingsPage([rating({ id: "rating-1", score: 5 }), rating({ id: "rating-2", score: 3 })], {
+          total: 3,
+          nextCursor: "rating-2",
+        });
+      },
+    );
+
+    render(<Profile />);
+
+    expect(await screen.findByText("5 / 5")).toBeTruthy();
+    expect(screen.getByText("Showing 2 of 3 rating(s).")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Load more ratings" }));
+
+    expect(await screen.findByText("4 / 5")).toBeTruthy();
+    expect(h.api.fetchRatingsReceived).toHaveBeenLastCalledWith(ADDRESS, {
+      cursor: "rating-2",
+    });
+    expect(screen.getByText("Showing 3 of 3 rating(s).")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Load more ratings" })).toBeNull();
   });
 
   it("shows an empty state when the address has not been rated", async () => {
