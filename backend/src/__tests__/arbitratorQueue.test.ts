@@ -1,4 +1,8 @@
-import express from "express";
+import express, {
+  type NextFunction,
+  type Request as ExpressRequest,
+  type Response as ExpressResponse,
+} from "express";
 import type { Server } from "node:http";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -7,7 +11,7 @@ const h = vi.hoisted(() => {
   return {
     callerAddress: arb,
     panel: [arb],
-    disputes: [] as any[],
+    disputes: [] as Array<Record<string, unknown>>,
     total: 0,
     consensus: { panelVersion: 2, threshold: 2 },
   };
@@ -17,8 +21,8 @@ const ARBITRATOR = h.panel[0];
 const NON_ARBITRATOR = "GOTHER22222222222222222222222222222222222222222222222222";
 
 vi.mock("../middleware/auth", () => ({
-  requireAuth: (req: any, res: any, next: any) => {
-    req.user = { stellarAddress: h.callerAddress };
+  requireAuth: (req: ExpressRequest, res: ExpressResponse, next: NextFunction) => {
+    (req as ExpressRequest & { user?: unknown }).user = { stellarAddress: h.callerAddress };
     res.locals.stellarAddress = h.callerAddress;
     next();
   },
@@ -131,7 +135,12 @@ describe("GET /api/disputes/queue (#528)", () => {
     h.total = 1;
 
     const res = await fetch(`${baseUrl}/api/disputes/queue?page=1&limit=10`);
-    const body = (await res.json()) as any;
+    const body = (await res.json()) as {
+      panelVersion: number;
+      threshold: number;
+      pagination: Record<string, unknown>;
+      data: Array<{ activeApprovalCount: number; callerHasApproved: boolean }>;
+    };
     expect(res.status).toBe(200);
     expect(body.panelVersion).toBe(2);
     expect(body.threshold).toBe(2);

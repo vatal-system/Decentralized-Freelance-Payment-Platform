@@ -90,11 +90,11 @@ beforeEach(() => {
   h.milestone.findUnique.mockReset();
   h.milestone.findFirst.mockReset();
   h.milestone.update.mockReset();
-  h.milestone.update.mockImplementation(({ where, data }: any) =>
+  h.milestone.update.mockImplementation(({ where, data }: { where: { id: string }; data: Record<string, unknown> }) =>
     Promise.resolve({ id: where.id, ...data }),
   );
   h.milestoneChangeRequest.create.mockReset();
-  h.milestoneChangeRequest.create.mockImplementation(({ data }: any) =>
+  h.milestoneChangeRequest.create.mockImplementation(({ data }: { data: Record<string, unknown> }) =>
     Promise.resolve({ id: "cr_1", createdAt: new Date(), updatedAt: new Date(), ...data }),
   );
   h.milestoneChangeRequest.updateMany.mockReset();
@@ -168,7 +168,7 @@ describe("Milestone Deliverables API (Issue #65)", () => {
         body: JSON.stringify({ fileName: "work.zip", fileUrl: "data:application/zip;base64,UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA==" }),
       });
       expect(res.status).toBe(403);
-      const json = (await res.json()) as any;
+      const json = (await res.json()) as { error?: { message?: string } };
       expect(json.error?.message ?? json.error).toMatch(/only the assigned freelancer/i);
     });
 
@@ -194,7 +194,7 @@ describe("Milestone Deliverables API (Issue #65)", () => {
         body: JSON.stringify({ fileName: "work.zip", fileUrl: "data:application/zip;base64,UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA==" }),
       });
       expect(res.status).toBe(400);
-      const json = (await res.json()) as any;
+      const json = (await res.json()) as { error?: { message?: string } };
       expect(json.error?.message ?? json.error).toMatch(/already released/i);
     });
 
@@ -241,7 +241,7 @@ describe("Milestone Deliverables API (Issue #65)", () => {
       });
 
       expect(res.status).toBe(201);
-      const json = (await res.json()) as any;
+      const json = (await res.json()) as { id?: string; fileName?: string };
       expect(json.id).toBe("deliv_1");
       expect(json.fileName).toBe("design_spec.pdf");
       expect(h.deliverable.create).toHaveBeenCalledWith(
@@ -298,7 +298,7 @@ describe("Milestone Deliverables API (Issue #65)", () => {
         headers: { Authorization: `Bearer ${token}` },
       });
       expect(res.status).toBe(200);
-      const json = (await res.json()) as any;
+      const json = (await res.json()) as Array<{ fileName?: string }>;
       expect(json).toHaveLength(1);
       expect(json[0].fileName).toBe("screenshot.png");
     });
@@ -342,7 +342,7 @@ describe("Milestone Deliverables API (Issue #65)", () => {
       });
 
       expect(res.status).toBe(201);
-      const json = (await res.json()) as any;
+      const json = (await res.json()) as { id?: string };
       expect(json.id).toBe("deliv_idx_1");
     });
 
@@ -366,7 +366,7 @@ describe("Milestone Deliverables API (Issue #65)", () => {
         headers: { Authorization: `Bearer ${token}` },
       });
       expect(res.status).toBe(200);
-      const json = (await res.json()) as any;
+      const json = (await res.json()) as Array<{ fileName?: string }>;
       expect(json).toHaveLength(1);
       expect(json[0].fileName).toBe("code.zip");
     });

@@ -715,7 +715,7 @@ disputesRouter.get("/queue", requireAuth, async (req, res, next) => {
       );
       return {
         ...d,
-        approvalProgress: buildApprovalProgress(d as any),
+        approvalProgress: buildApprovalProgress(d),
         activeApprovalCount: activeApprovals.length,
         callerHasApproved,
       };
@@ -753,7 +753,7 @@ disputesRouter.get("/:id", async (req, res, next) => {
     if (!dispute) throw new AppError(404, "Dispute not found");
     res.json({
       ...dispute,
-      approvalProgress: buildApprovalProgress(dispute as any),
+      approvalProgress: buildApprovalProgress(dispute),
     });
   } catch (err) {
     next(err);
@@ -1374,7 +1374,7 @@ disputesRouter.post("/:id/sync", requireAuth, validate(syncSchema), async (req, 
         escrowId: dispute.job.escrowId,
         reason: dispute.reason,
         panel,
-        db: prisma as any,
+        db: prisma,
       });
     } catch (notifyErr) {
       console.error("[notifications] Failed to send dispute notification:", notifyErr);

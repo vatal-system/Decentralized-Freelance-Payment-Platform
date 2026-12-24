@@ -9,13 +9,16 @@ import {
   type DisputeEvidenceRetentionStore,
 } from "../lib/cleanup";
 
-type Row = Record<string, any>;
+type Row = Record<string, unknown>;
 
-function matchesWhere(row: Row, where: Record<string, any>): boolean {
+function matchesWhere(row: Row, where: Record<string, unknown>): boolean {
   return Object.entries(where).every(([key, condition]) => {
     if (condition && typeof condition === "object" && "lt" in condition) {
       if (row[key] === null || row[key] === undefined) return false;
-      return new Date(row[key]).getTime() < new Date(condition.lt).getTime();
+      return (
+        new Date(row[key] as string | number | Date).getTime() <
+        new Date(condition.lt as string | number | Date).getTime()
+      );
     }
     return row[key] === condition;
   });
@@ -24,22 +27,23 @@ function matchesWhere(row: Row, where: Record<string, any>): boolean {
 function fakeStore(initial: Row[], keyField: "id" | "address" = "id") {
   let rows = initial.map((row) => ({ ...row }));
   const store = {
-    findMany: vi.fn(async ({ where, take }: { where: Record<string, any>; take: number }) => {
+    findMany: vi.fn(async ({ where, take }: { where: Record<string, unknown>; take: number }) => {
       const matched = rows
         .filter((row) => matchesWhere(row, where))
         .sort((a, b) => String(a[keyField]).localeCompare(String(b[keyField])));
       return matched.slice(0, take).map((row) => ({ [keyField]: row[keyField] }));
     }),
-    deleteMany: vi.fn(async ({ where }: { where: Record<string, any> }) => {
-      const keys: string[] = where[keyField]?.in ?? [];
+    deleteMany: vi.fn(async ({ where }: { where: Record<string, unknown> }) => {
+      const keys: string[] =
+        (where[keyField] as { in?: string[] } | undefined)?.in ?? [];
       const before = rows.length;
-      rows = rows.filter((row) => !keys.includes(row[keyField]));
+      rows = rows.filter((row) => !keys.includes(String(row[keyField])));
       return { count: before - rows.length };
     }),
   };
   return {
     store,
-    remaining: () => rows.map((row) => row[keyField]),
+    remaining: () => rows.map((row) => String(row[keyField])),
   };
 }
 
@@ -294,7 +298,13 @@ describe("startCleanupJob (#554)", () => {
 
 describe("purgeExpiredDisputeEvidence (#534)", () => {
   it("redacts evidence payloads past retention while preserving hashes and respecting legalHold", async () => {
-    const rows: Row[] = [
+    const rows: Array<
+      Row & {
+        id: string;
+        purgedAt: unknown;
+        dispute: { legalHold: boolean; status: string; resolvedAt: Date };
+      }
+    > = [
       {
         id: "ev_expired",
         note: "sensitive note",
@@ -344,7 +354,7 @@ describe("purgeExpiredDisputeEvidence (#534)", () => {
 
     const store: DisputeEvidenceRetentionStore = {
       findMany: vi.fn(async ({ where, take }) => {
-        const cutoff = (where.dispute as any).resolvedAt.lt as Date;
+        const cutoff = (where.dispute as { resolvedAt: { lt: Date } }).resolvedAt.lt;
         return rows
           .filter(
             (r) =>

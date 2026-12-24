@@ -52,41 +52,66 @@ export function leaseId(network: string, contractId: string): string {
   return `indexer:${network}:${contractId}`;
 }
 
+interface PrismaLeaseDelegate {
+  create(args: {
+    data: {
+      id: string;
+      network: string;
+      contractId: string;
+      ownerId: string;
+      acquiredAt: Date;
+      heartbeatAt: Date;
+      expiresAt: Date;
+    };
+  }): Promise<unknown>;
+  updateMany(args: {
+    where: Record<string, unknown>;
+    data: Record<string, unknown>;
+  }): Promise<{ count?: number } | null>;
+  deleteMany?(args: { where: { id: string; ownerId: string } }): Promise<unknown>;
+}
+
 /** Prisma-backed lease store, or null when the model is unavailable (unit tests). */
-export function createPrismaLeaseStore(prismaLike: any): IndexerLeaseStore | null {
-  const model = prismaLike?.indexerLease;
+export function createPrismaLeaseStore(prismaLike: unknown): IndexerLeaseStore | null {
+  const model = (prismaLike as { indexerLease?: Partial<PrismaLeaseDelegate> } | null)
+    ?.indexerLease;
   if (!model?.create || !model?.updateMany) return null;
+  const create = model.create.bind(model);
+  const updateMany = model.updateMany.bind(model);
+  const deleteMany = model.deleteMany?.bind(model);
   return {
     async tryAcquire({ id, network, contractId, ownerId, now, expiresAt }) {
       try {
-        await model.create({
+        await create({
           data: { id, network, contractId, ownerId, acquiredAt: now, heartbeatAt: now, expiresAt },
         });
         return true;
-      } catch (err: any) {
-        if (err?.code !== "P2002" && !String(err?.message ?? "").includes("Unique constraint")) {
+      } catch (err: unknown) {
+        const code = (err as { code?: string } | null)?.code;
+        const message = (err as { message?: string } | null)?.message ?? "";
+        if (code !== "P2002" && !message.includes("Unique constraint")) {
           // Fall through to the conditional takeover attempt: a concurrent
           // create may have raced us, which updateMany can still resolve.
         }
       }
-      const result = await model.updateMany({
+      const result = await updateMany({
         where: { id, expiresAt: { lte: now } },
         data: { ownerId, network, contractId, acquiredAt: now, heartbeatAt: now, expiresAt },
       });
       return (result?.count ?? 0) > 0;
     },
     async renew({ id, ownerId, now, expiresAt }) {
-      const result = await model.updateMany({
+      const result = await updateMany({
         where: { id, ownerId, expiresAt: { gt: now } },
         data: { heartbeatAt: now, expiresAt },
       });
       return (result?.count ?? 0) > 0;
     },
     async release({ id, ownerId, now }) {
-      if (model.deleteMany) {
-        await model.deleteMany({ where: { id, ownerId } });
+      if (deleteMany) {
+        await deleteMany({ where: { id, ownerId } });
       } else {
-        await model.updateMany({
+        await updateMany({
           where: { id, ownerId },
           data: { expiresAt: now, heartbeatAt: now },
         });

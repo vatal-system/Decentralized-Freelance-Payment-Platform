@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { Keypair, scValToNative, xdr } from "@stellar/stellar-sdk";
+import { Keypair, scValToNative } from "@stellar/stellar-sdk";
 import {
   buildCreateArgs,
   buildUpdateMilestonesArgs,

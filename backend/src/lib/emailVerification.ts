@@ -32,7 +32,7 @@ export function generateVerificationToken(): string {
 export async function sendVerificationEmail(
   email: string,
   verificationToken: string,
-  stellarAddress: string,
+  _stellarAddress: string,
 ): Promise<void> {
   const provider = getEmailProvider();
   const verificationUrl = `${config.FRONTEND_URL}/verify-email?token=${encodeURIComponent(verificationToken)}`;

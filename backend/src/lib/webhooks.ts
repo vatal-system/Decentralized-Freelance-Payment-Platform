@@ -503,7 +503,6 @@ async function readBoundedBody(response: Response, maxBytes: number): Promise<st
   let received = 0;
   let result = "";
   try {
-    // eslint-disable-next-line no-constant-condition
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -607,11 +606,8 @@ export async function deliverWebhookWithRetry(
       let currentUrl = await validateTarget(url);
       let redirects = 0;
 
-      // eslint-disable-next-line no-constant-condition
       while (true) {
-        let response: Response;
-        try {
-          response = await fetcher(currentUrl, {
+        const response = await fetcher(currentUrl, {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
@@ -627,9 +623,6 @@ export async function deliverWebhookWithRetry(
             redirect: "manual",
             signal: controller.signal,
           });
-        } catch (err) {
-          throw err;
-        }
 
         if (response.status >= 300 && response.status < 400) {
           const location = response.headers?.get?.("location");
@@ -722,10 +715,22 @@ export interface WebhookStore {
     findUnique?: (args: { where: { id: string } }) => Promise<WebhookSubscriptionRecord | null>;
   };
   webhookDelivery?: {
-    create: (args: { data: any }) => Promise<any>;
-    findMany: (args: { where: any; take?: number; orderBy?: any }) => Promise<any[]>;
-    update: (args: { where: { id: string }; data: any }) => Promise<any>;
-    updateMany?: (args: { where: any; data: any }) => Promise<{ count: number }>;
+    create: (args: {
+      data: Record<string, unknown>;
+    }) => Promise<WebhookDeliveryRecord | null>;
+    findMany: (args: {
+      where: Record<string, unknown>;
+      take?: number;
+      orderBy?: Record<string, unknown>;
+    }) => Promise<WebhookDeliveryRecord[]>;
+    update: (args: {
+      where: { id: string };
+      data: Record<string, unknown>;
+    }) => Promise<unknown>;
+    updateMany?: (args: {
+      where: Record<string, unknown>;
+      data: Record<string, unknown>;
+    }) => Promise<{ count: number }>;
   };
 }
 
@@ -757,7 +762,7 @@ async function resolveSubscriptionSecret(
 export async function dispatchWebhooksForEvent(
   event: string,
   data: Record<string, unknown>,
-  store: WebhookStore = prisma,
+  store: WebhookStore = prisma as unknown as WebhookStore,
   deliveryOptions: DeliveryOptions = {},
 ): Promise<void> {
   if (!store?.webhookSubscription?.findMany) return;
@@ -862,7 +867,7 @@ const inFlightDeliveries = new Set<string>();
  * workers cannot double-deliver the same attempt.
  */
 export async function processPendingWebhookDeliveries(
-  store: WebhookStore = prisma,
+  store: WebhookStore = prisma as unknown as WebhookStore,
   options: ProcessDeliveriesOptions = {},
 ): Promise<{ processed: number; succeeded: number; retried: number; deadLettered: number }> {
   if (!store?.webhookDelivery?.findMany || !store?.webhookDelivery?.update) {
@@ -877,7 +882,7 @@ export async function processPendingWebhookDeliveries(
   const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
   const concurrency = Math.max(1, options.concurrency ?? DEFAULT_WORKER_CONCURRENCY);
 
-  let pending: any[] = [];
+  let pending: WebhookDeliveryRecord[] = [];
   try {
     pending = await store.webhookDelivery.findMany({
       where: {
@@ -893,7 +898,7 @@ export async function processPendingWebhookDeliveries(
     return { processed: 0, succeeded: 0, retried: 0, deadLettered: 0 };
   }
 
-  const claimed: any[] = [];
+  const claimed: WebhookDeliveryRecord[] = [];
   const leaseUntil = new Date(Date.now() + leaseMs);
   for (const delivery of pending ?? []) {
     if (!delivery?.id) continue;
@@ -926,7 +931,7 @@ export async function processPendingWebhookDeliveries(
   let retried = 0;
   let deadLettered = 0;
 
-  const processOne = async (delivery: any): Promise<void> => {
+  const processOne = async (delivery: WebhookDeliveryRecord): Promise<void> => {
     processed++;
     try {
       const secret = await resolveSubscriptionSecret(
@@ -1029,7 +1034,6 @@ export async function processPendingWebhookDeliveries(
   for (let i = 0; i < workerCount; i++) {
     runners.push(
       (async () => {
-        // eslint-disable-next-line no-constant-condition
         while (true) {
           const current = index++;
           if (current >= claimed.length) break;
@@ -1070,7 +1074,7 @@ export function startWebhookRetryWorker(
     maxRedirects?: number;
   } = {},
 ): WebhookWorkerHandle {
-  const store = options.store ?? prisma;
+  const store = options.store ?? (prisma as unknown as WebhookStore);
   const intervalMs = options.intervalMs ?? 5000;
   let running = false;
   let timer: NodeJS.Timeout | null = null;

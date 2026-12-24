@@ -78,37 +78,88 @@ export interface OnChainStateReader {
   ): Promise<ChainStateSnapshot<ChainDisputeSnapshot> | null>;
 }
 
+export interface ReconciliationMilestone {
+  id: string;
+  index?: number | null;
+  amount?: unknown;
+  status?: string | null;
+  releasedAmount?: unknown;
+  releasedAt?: unknown;
+  preResolutionReleasedAmount?: unknown;
+  [key: string]: unknown;
+}
+
+export interface ReconciliationDispute {
+  id?: string;
+  jobId?: string;
+  onChainId?: unknown;
+  status?: string | null;
+  clientShare?: unknown;
+  freelancerShare?: unknown;
+  clientShareBaseUnits?: unknown;
+  freelancerShareBaseUnits?: unknown;
+  priorReleasedBaseUnits?: unknown;
+  underReviewAt?: unknown;
+  [key: string]: unknown;
+}
+
+export interface ReconciliationJobRow {
+  id: string;
+  escrowId?: unknown;
+  asset: string;
+  status: string;
+  totalAmount?: unknown;
+  client?: { stellarAddress?: string } | null;
+  freelancer?: { stellarAddress?: string } | null;
+  clientAddress?: string | null;
+  freelancerAddress?: string | null;
+  milestones?: ReconciliationMilestone[];
+  disputes?: ReconciliationDispute[];
+  [key: string]: unknown;
+}
+
+export interface ReconciliationRunRow {
+  id?: string;
+  startedAt?: Date | string | null;
+  finishedAt?: Date | string | null;
+  status?: string | null;
+  mismatchCount?: number | null;
+  repairedCount?: number | null;
+  failedCount?: number | null;
+  checkedJobs?: number | null;
+}
+
 export interface ReconciliationStore {
   job: {
-    findMany(args?: any): Promise<any[]>;
-    update?(args: any): Promise<any>;
-    updateMany?(args: any): Promise<any>;
-    findUnique?(args: any): Promise<any>;
+    findMany(args?: Record<string, unknown>): Promise<ReconciliationJobRow[]>;
+    update?(args: Record<string, unknown>): Promise<unknown>;
+    updateMany?(args: Record<string, unknown>): Promise<unknown>;
+    findUnique?(args: Record<string, unknown>): Promise<ReconciliationJobRow | null>;
   };
   milestone: {
-    update(args: any): Promise<any>;
-    updateMany?(args: any): Promise<any>;
+    update(args: Record<string, unknown>): Promise<unknown>;
+    updateMany?(args: Record<string, unknown>): Promise<unknown>;
   };
   dispute: {
-    upsert?(args: any): Promise<any>;
-    update?(args: any): Promise<any>;
-    updateMany?(args: any): Promise<any>;
-    findMany?(args: any): Promise<any>;
-    findFirst?(args: any): Promise<any>;
+    upsert?(args: Record<string, unknown>): Promise<ReconciliationDispute | null>;
+    update?(args: Record<string, unknown>): Promise<ReconciliationDispute | null>;
+    updateMany?(args: Record<string, unknown>): Promise<unknown>;
+    findMany?(args: Record<string, unknown>): Promise<ReconciliationDispute[]>;
+    findFirst?(args: Record<string, unknown>): Promise<ReconciliationDispute | null>;
   };
   reconciliationRun?: {
-    create?(args: any): Promise<any>;
-    update?(args: any): Promise<any>;
-    findFirst?(args: any): Promise<any>;
+    create?(args: Record<string, unknown>): Promise<ReconciliationRunRow | null>;
+    update?(args: Record<string, unknown>): Promise<unknown>;
+    findFirst?(args: Record<string, unknown>): Promise<ReconciliationRunRow | null>;
   };
   reconciliationAudit?: {
-    create?(args: any): Promise<any>;
-    createMany?(args: any): Promise<any>;
-    findMany?(args: any): Promise<any>;
+    create?(args: Record<string, unknown>): Promise<unknown>;
+    createMany?(args: Record<string, unknown>): Promise<unknown>;
+    findMany?(args: Record<string, unknown>): Promise<unknown[]>;
   };
   notification?: {
-    create?(args: any): Promise<any>;
-    findUnique?(args: any): Promise<any>;
+    create?(args: Record<string, unknown>): Promise<unknown>;
+    findUnique?(args: Record<string, unknown>): Promise<unknown>;
   };
 }
 
@@ -251,7 +302,7 @@ export class SorobanOnChainStateReader implements OnChainStateReader {
       .addOperation(contract.call(method, ...args))
       .setTimeout(30)
       .build();
-    const sim: any = await server.simulateTransaction(tx);
+    const sim = await server.simulateTransaction(tx);
     if (typeof sim?.latestLedger === "number") {
       this.lastLedger = Math.max(this.lastLedger ?? 0, sim.latestLedger);
     }
@@ -292,14 +343,14 @@ export class SorobanOnChainStateReader implements OnChainStateReader {
         client: asString(data.client) ?? undefined,
         freelancer: asString(data.freelancer) ?? undefined,
         token: asString(data.token) ?? undefined,
-        total_amount: (data.total_amount ?? data.totalAmount ?? 0) as any,
+        total_amount: (data.total_amount ?? data.totalAmount ?? 0) as ChainEscrowSnapshot["total_amount"],
         status: data.status,
         milestones: milestonesRaw.map((m) => ({
-          amount: (m.amount ?? 0) as any,
+          amount: (m.amount ?? 0) as ChainMilestoneSnapshot["amount"],
           released: Boolean(m.released),
-          released_amount: (m.released_amount ?? m.releasedAmount ?? 0) as any,
-          releasedAmount: (m.releasedAmount ?? m.released_amount ?? 0) as any,
-          deadline: m.deadline as any,
+          released_amount: (m.released_amount ?? m.releasedAmount ?? 0) as ChainMilestoneSnapshot["released_amount"],
+          releasedAmount: (m.releasedAmount ?? m.released_amount ?? 0) as ChainMilestoneSnapshot["releasedAmount"],
+          deadline: m.deadline as ChainMilestoneSnapshot["deadline"],
         })),
       };
       return { state, ledger: this.lastLedger ?? undefined };
@@ -328,16 +379,16 @@ export class SorobanOnChainStateReader implements OnChainStateReader {
       const data = raw as Record<string, unknown>;
       const state: ChainDisputeSnapshot = {
         id: disputeId,
-        escrow_id: (data.escrow_id ?? data.escrowId ?? escrowId) as any,
-        escrowId: (data.escrowId ?? data.escrow_id ?? escrowId) as any,
+        escrow_id: (data.escrow_id ?? data.escrowId ?? escrowId) as ChainDisputeSnapshot["escrow_id"],
+        escrowId: (data.escrowId ?? data.escrow_id ?? escrowId) as ChainDisputeSnapshot["escrowId"],
         raised_by: asString(data.raised_by ?? data.raisedBy) ?? undefined,
         raisedBy: asString(data.raisedBy ?? data.raised_by) ?? undefined,
         reason: asString(data.reason) ?? undefined,
         status: data.status,
-        client_share: (data.client_share ?? data.clientShare ?? 0) as any,
-        freelancer_share: (data.freelancer_share ?? data.freelancerShare ?? 0) as any,
-        clientShare: (data.clientShare ?? data.client_share ?? 0) as any,
-        freelancerShare: (data.freelancerShare ?? data.freelancer_share ?? 0) as any,
+        client_share: (data.client_share ?? data.clientShare ?? 0) as ChainDisputeSnapshot["client_share"],
+        freelancer_share: (data.freelancer_share ?? data.freelancerShare ?? 0) as ChainDisputeSnapshot["freelancer_share"],
+        clientShare: (data.clientShare ?? data.client_share ?? 0) as ChainDisputeSnapshot["clientShare"],
+        freelancerShare: (data.freelancerShare ?? data.freelancer_share ?? 0) as ChainDisputeSnapshot["freelancerShare"],
       };
       return { state, ledger: this.lastLedger ?? undefined };
     } catch (err) {
@@ -348,7 +399,7 @@ export class SorobanOnChainStateReader implements OnChainStateReader {
   }
 }
 
-async function readJsonSafe(value: unknown): Promise<any> {
+async function readJsonSafe(value: unknown): Promise<unknown> {
   try {
     return JSON.parse(
       JSON.stringify(value, (_key, val) => (typeof val === "bigint" ? val.toString() : val)),
@@ -362,19 +413,35 @@ async function readJsonSafe(value: unknown): Promise<any> {
  * Compare and (unless dryRun) repair one linked job against authoritative chain
  * snapshots. Pure enough to drive with injected reader/store in tests.
  */
-function unwrapSnapshot<T>(value: any): ChainStateSnapshot<T> | null {
+function unwrapSnapshot<T>(value: unknown): ChainStateSnapshot<T> | null {
   if (value === null || value === undefined) return null;
-  const ledger = value.ledger ?? value.sourceLedger;
-  const txHash = value.txHash ?? value.sourceTxHash ?? null;
-  const eventId = value.eventId ?? value.sourceEventId ?? null;
-  if (value.state !== undefined) {
-    return { state: value.state as T, ledger, txHash, eventId };
+  const record = value as Record<string, unknown>;
+  const ledger =
+    typeof record.ledger === "number"
+      ? record.ledger
+      : typeof record.sourceLedger === "number"
+        ? record.sourceLedger
+        : undefined;
+  const txHash =
+    typeof record.txHash === "string"
+      ? record.txHash
+      : typeof record.sourceTxHash === "string"
+        ? record.sourceTxHash
+        : null;
+  const eventId =
+    typeof record.eventId === "string"
+      ? record.eventId
+      : typeof record.sourceEventId === "string"
+        ? record.sourceEventId
+        : null;
+  if (record.state !== undefined) {
+    return { state: record.state as T, ledger, txHash, eventId };
   }
   return { state: value as T, ledger, txHash, eventId };
 }
 
 export async function reconcileJob(
-  job: any,
+  job: ReconciliationJobRow,
   rawChainEscrow: ChainStateSnapshot<ChainEscrowSnapshot> | null,
   rawChainDispute: ChainStateSnapshot<ChainDisputeSnapshot> | null,
   store: ReconciliationStore,
@@ -570,7 +637,9 @@ export async function reconcileJob(
   }
 
   // Milestones: compare amounts, status and released amounts by index.
-  const localMilestones: any[] = Array.isArray(job.milestones) ? [...job.milestones] : [];
+  const localMilestones: ReconciliationMilestone[] = Array.isArray(job.milestones)
+    ? [...job.milestones]
+    : [];
   const chainMilestones = Array.isArray(escrow.milestones) ? escrow.milestones : [];
   if (localMilestones.length !== chainMilestones.length) {
     await record({
@@ -701,14 +770,14 @@ export async function reconcileJob(
   }
 
   // Dispute state + exact shares.
-  let localDispute: any = null;
+  let localDispute: ReconciliationDispute | null = null;
   if (Array.isArray(job.disputes) && job.disputes.length > 0) {
     const chainId = asBase(chainDispute?.state.id);
     localDispute =
       (chainId !== null
-        ? job.disputes.find((d: any) => d.onChainId !== null && BigInt(d.onChainId) === chainId)
+        ? job.disputes.find((d) => d.onChainId !== null && BigInt(String(d.onChainId)) === chainId)
         : null) ??
-      job.disputes.find((d: any) => d.status !== "PENDING") ??
+      job.disputes.find((d) => d.status !== "PENDING") ??
       job.disputes[0];
   }
 
@@ -759,7 +828,7 @@ export async function reconcileJob(
             : {}),
         },
       });
-      if (job.disputes) job.disputes.push(created);
+      if (job.disputes && created) job.disputes.push(created);
       localDispute = created ?? { jobId: job.id, status: mappedStatus };
     }
     await record({
@@ -783,7 +852,7 @@ export async function reconcileJob(
         } else if (typeof store.dispute.upsert === "function") {
           await store.dispute.upsert({
             where: { jobId: job.id },
-            create: {} as any,
+            create: {},
             update: { onChainId: chainId },
           });
         }
@@ -934,7 +1003,7 @@ export async function reconcileJob(
 
 async function updateDispute(
   store: ReconciliationStore,
-  dispute: any,
+  dispute: ReconciliationDispute,
   data: Record<string, unknown>,
 ): Promise<void> {
   if (typeof store.dispute.update === "function" && dispute.id) {
@@ -962,7 +1031,7 @@ export async function runReconciliation(
   const trigger = options.trigger ?? "manual";
   const startedAt = options.now ?? new Date();
   const log = options.log ?? ((message: string) => console.log(message));
-  let run: any = null;
+  let run: ReconciliationRunRow | null = null;
   try {
     if (!dryRun && store.reconciliationRun?.create) {
       run = await store.reconciliationRun.create({
@@ -1217,10 +1286,12 @@ export async function getReconciliationStatus(options: {
   lastStatus: string | null;
   maxAgeMs: number;
 }> {
-  const model = options.store?.reconciliationRun ?? (prisma as any)?.reconciliationRun;
+  const model =
+    options.store?.reconciliationRun ??
+    (prisma as unknown as ReconciliationStore).reconciliationRun;
   const now = options.now ?? new Date();
   const maxAgeMs = options.maxAgeMs ?? config.RECONCILIATION_MAX_AGE_MS ?? 15 * 60 * 1000;
-  let row: any = null;
+  let row: ReconciliationRunRow | null = null;
   if (typeof model?.findFirst === "function") {
     try {
       row = await model.findFirst({ orderBy: { startedAt: "desc" } });

@@ -16,7 +16,11 @@ import { Keypair } from "@stellar/stellar-sdk";
 import { SignJWT } from "jose";
 
 const logSpy = vi.hoisted(() => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }));
-vi.mock("../lib/logger", () => ({ logger: logSpy }));
+vi.mock("../lib/logger", () => ({
+  logger: logSpy,
+  runWithContext: (_ctx: unknown, fn: () => unknown) => fn(),
+  getCorrelationId: () => undefined,
+}));
 
 const CLIENT = Keypair.random().publicKey();
 const FREELANCER = Keypair.random().publicKey();
@@ -92,11 +96,17 @@ async function tokenFor(address: string): Promise<string> {
     .sign(new TextEncoder().encode(process.env.JWT_SECRET));
 }
 
-async function get(path: string, address: string) {
+type MessageBody = {
+  ticket?: string;
+  expiresInSeconds?: number;
+  markedRead?: number;
+};
+
+async function get<T = MessageBody>(path: string, address: string) {
   const res = await fetch(`${baseUrl}/api/messages${path}`, {
     headers: { Authorization: `Bearer ${await tokenFor(address)}` },
   });
-  return { status: res.status, body: (await res.json()) as any };
+  return { status: res.status, body: (await res.json()) as T };
 }
 
 async function post(path: string, address: string, body?: unknown) {
@@ -108,7 +118,7 @@ async function post(path: string, address: string, body?: unknown) {
     },
     body: JSON.stringify(body ?? {}),
   });
-  return { status: res.status, body: (await res.json()) as any };
+  return { status: res.status, body: (await res.json()) as MessageBody };
 }
 
 /** The job as `loadParticipantJob` reads it: both parties plus their row ids. */
@@ -142,7 +152,7 @@ describe("GET /api/messages/:jobId", () => {
       { ...messageRow(), sender: { stellarAddress: FREELANCER, displayName: null } },
     ]);
 
-    const res = await get("/job_1", CLIENT);
+    const res = await get<Array<{ id: string; sender: { stellarAddress: string } }>>("/job_1", CLIENT);
 
     expect(res.status).toBe(200);
     expect(res.body).toHaveLength(1);
@@ -163,7 +173,7 @@ describe("GET /api/messages/:jobId", () => {
       messageRow({ id: "message_1" }),
     ]);
 
-    const res = await get("/job_1?limit=2&before=message_3", CLIENT);
+    const res = await get<Array<{ id: string }>>("/job_1?limit=2&before=message_3", CLIENT);
 
     expect(res.status).toBe(200);
     expect(res.body.map((message: { id: string }) => message.id)).toEqual([

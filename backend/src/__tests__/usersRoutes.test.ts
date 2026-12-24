@@ -378,6 +378,27 @@ describe("GET /api/users/:address/reminders (#74)", () => {
   });
 });
 
+type ExportJson = {
+  exportedAt?: string;
+  profile: { stellarAddress?: string; displayName?: string; email?: string };
+  jobs: {
+    asClient: Array<{ freelancerId?: string }>;
+    asFreelancer: Array<{ clientId?: string }>;
+  };
+  proposals: unknown[];
+  deliverables: unknown[];
+  ratings: {
+    received: Array<{ raterId?: string }>;
+    given: Array<{ rateeId?: string }>;
+  };
+  messages: Array<{ body?: string; sender?: unknown }>;
+  savedJobs: unknown[];
+  notifications: unknown[];
+  redacted?: boolean;
+  stellarAddress?: string;
+  retentionExceptions?: unknown[];
+};
+
 describe("GET /api/users/me/export (Issue #310)", () => {
   it("rejects unauthenticated requests with 401", async () => {
     const res = await fetch(`${baseUrl}/api/users/me/export`);
@@ -388,7 +409,7 @@ describe("GET /api/users/me/export (Issue #310)", () => {
     const token = await tokenFor(USER);
     const consoleInfoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
 
-    h.user.findUnique.mockImplementation(({ where, select, include }: any) => {
+    h.user.findUnique.mockImplementation(({ where, select, include }: { where: { stellarAddress: string }; select?: { sessions?: unknown }; include?: unknown }) => {
       if (select?.sessions) {
         return Promise.resolve({ id: `auth_${where.stellarAddress}`, sessions: [{ tokenVersion: 0 }] });
       }
@@ -442,7 +463,7 @@ describe("GET /api/users/me/export (Issue #310)", () => {
     });
 
     expect(res.status).toBe(200);
-    const json = (await res.json()) as any;
+    const json = (await res.json()) as ExportJson;
 
     expect(json.exportedAt).toBeDefined();
     expect(json.profile.stellarAddress).toBe(USER);
@@ -466,7 +487,7 @@ describe("GET /api/users/me/export (Issue #310)", () => {
     const token = await tokenFor(USER);
     const consoleInfoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
 
-    h.user.findUnique.mockImplementation(({ where, select, include }: any) => {
+    h.user.findUnique.mockImplementation(({ where, select, include }: { where: { stellarAddress: string }; select?: { sessions?: unknown }; include?: unknown }) => {
       if (select?.sessions) {
         return Promise.resolve({ id: `auth_${where.stellarAddress}`, sessions: [{ tokenVersion: 0 }] });
       }
@@ -518,14 +539,14 @@ describe("GET /api/users/me/export (Issue #310)", () => {
     });
 
     expect(res.status).toBe(200);
-    const json = (await res.json()) as any;
+    const json = (await res.json()) as ExportJson;
 
     expect(h.message.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { senderId: "user-123" },
       }),
     );
-    const callArg = h.message.findMany.mock.calls[0]?.[0] as any;
+    const callArg = h.message.findMany.mock.calls[0]?.[0] as { where: { OR?: unknown }; include?: unknown };
     expect(callArg.where.OR).toBeUndefined();
     expect(callArg.include).toBeUndefined();
 
@@ -552,7 +573,7 @@ describe("DELETE /api/users/me (Issue #310)", () => {
     const token = await tokenFor(USER);
 
     let erased = false;
-    h.user.findUnique.mockImplementation(({ where, select }: any) => {
+    h.user.findUnique.mockImplementation(({ where, select }: { where: { stellarAddress: string }; select?: { sessions?: unknown } }) => {
       if (select?.sessions) {
         return Promise.resolve({
           id: `auth_${where.stellarAddress}`,
@@ -574,7 +595,7 @@ describe("DELETE /api/users/me (Issue #310)", () => {
     });
 
     expect(res.status).toBe(200);
-    const json = (await res.json()) as any;
+    const json = (await res.json()) as ExportJson;
     expect(json.redacted).toBe(true);
     expect(json.stellarAddress).toBe(USER);
     expect(Array.isArray(json.retentionExceptions)).toBe(true);

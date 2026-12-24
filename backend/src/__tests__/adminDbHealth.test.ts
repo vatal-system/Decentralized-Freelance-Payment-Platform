@@ -28,6 +28,15 @@ vi.mock("../db", () => ({
   },
 }));
 
+interface DbHealthResponse {
+  status: string;
+  cacheHitRatio: { table: number | null; index: number | null };
+  unusedIndexes: Array<{ tableName: string }> | null;
+  indexes: Array<{ tableName: string }> | null;
+  errors?: Record<string, string>;
+  warning?: string;
+}
+
 let baseUrl: string;
 let server: Server;
 
@@ -122,14 +131,14 @@ describe("GET /api/admin/db-health & GET /api/admin/indexer/db-health (issue #37
     });
     expect(res.status).toBe(200);
 
-    const body = (await res.json()) as any;
+    const body = (await res.json()) as DbHealthResponse;
     expect(body.status).toBe("healthy");
     expect(body.cacheHitRatio.table).toBe(99.85);
     expect(body.cacheHitRatio.index).toBe(99.95);
     expect(body.unusedIndexes).toHaveLength(1);
-    expect(body.unusedIndexes[0].tableName).toBe("Notification");
+    expect(body.unusedIndexes?.[0]?.tableName).toBe("Notification");
     expect(body.indexes).toHaveLength(1);
-    expect(body.indexes[0].tableName).toBe("Job");
+    expect(body.indexes?.[0]?.tableName).toBe("Job");
   });
 
   it("returns unavailable with null metrics and no fabricated ratios when all catalog queries fail (issue #539)", async () => {
@@ -147,7 +156,7 @@ describe("GET /api/admin/db-health & GET /api/admin/indexer/db-health (issue #37
     });
     expect(res.status).toBe(200);
 
-    const body = (await res.json()) as any;
+    const body = (await res.json()) as DbHealthResponse;
     expect(body.status).toBe("unavailable");
     expect(body.cacheHitRatio).toEqual({ table: null, index: null });
     expect(body.unusedIndexes).toBeNull();
@@ -181,7 +190,7 @@ describe("GET /api/admin/db-health & GET /api/admin/indexer/db-health (issue #37
     });
     expect(res.status).toBe(200);
 
-    const body = (await res.json()) as any;
+    const body = (await res.json()) as DbHealthResponse;
     expect(body.status).toBe("degraded");
     expect(body.cacheHitRatio).toEqual({ table: 88.5, index: 91.2 });
     expect(body.unusedIndexes).toBeNull();
@@ -212,7 +221,7 @@ describe("GET /api/admin/db-health & GET /api/admin/indexer/db-health (issue #37
     });
     expect(res.status).toBe(200);
 
-    const body = (await res.json()) as any;
+    const body = (await res.json()) as DbHealthResponse;
     expect(body.status).toBe("healthy");
     expect(body.cacheHitRatio).toEqual({ table: 0, index: 0 });
 
@@ -234,7 +243,7 @@ describe("GET /api/admin/db-health & GET /api/admin/indexer/db-health (issue #37
       headers: { Authorization: `Bearer ${token}` },
     });
     expect(res2.status).toBe(200);
-    const body2 = (await res2.json()) as any;
+    const body2 = (await res2.json()) as DbHealthResponse;
     expect(body2.cacheHitRatio).toEqual({ table: null, index: null });
   });
 });

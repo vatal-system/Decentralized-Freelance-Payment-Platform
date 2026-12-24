@@ -314,7 +314,12 @@ export function buildEscrowReceipt(
 
   const disputedBase = disputedTotal > 0n ? disputedTotal : totalBase;
 
-  const receipt: any = {
+  type ReceiptShape = Omit<EscrowReceipt, "totals" | "dispute" | "disputes"> & {
+    totals: Partial<EscrowReceipt["totals"]>;
+    dispute?: ReceiptDisputeOutput;
+    disputes?: ReceiptDisputeOutput[];
+  };
+  const receipt: ReceiptShape = {
     escrowId: String(escrowId),
     generatedAt: generatedAt.toISOString(),
     job: {
@@ -374,9 +379,10 @@ export function buildEscrowReceipt(
 
   if (disputeDetail) receipt.dispute = disputeDetail;
   if (extendedShape) {
-    receipt.disputes = disputeOutputs;
+    let disputeList = disputeOutputs;
     const legacy = disputeDetail ? [disputeDetail] : [];
-    if (receipt.disputes.length === 0) receipt.disputes = legacy;
+    if (disputeList.length === 0) disputeList = legacy;
+    receipt.disputes = disputeList;
   }
   return receipt as EscrowReceipt;
 }

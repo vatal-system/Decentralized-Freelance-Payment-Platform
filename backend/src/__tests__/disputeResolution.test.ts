@@ -2,7 +2,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import express from "express";
 import type { Server } from "node:http";
 import { SignJWT } from "jose";
-import { recordImmutableDisputeResolution } from "../lib/disputeResolution";
+import {
+  recordImmutableDisputeResolution,
+  type DisputeResolutionRecord,
+} from "../lib/disputeResolution";
 
 const CLIENT = "GBPLJHDI6RPLS4EEJJTM7EVEV3UNTXLFAACWA63QSTHGLWH5RO3LQ75B";
 const FREELANCER = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN";
@@ -35,14 +38,14 @@ async function tokenFor(address: string): Promise<string> {
 
 describe("Immutable dispute resolution records (#533)", () => {
   it("persists resolution with evidence snapshot and approvers once, ignoring replays", async () => {
-    const records = new Map<string, any>();
-    const createSpy = vi.fn(async ({ data }: { data: any }) => {
+    const records = new Map<string, DisputeResolutionRecord>();
+    const createSpy = vi.fn(async ({ data }: { data: Record<string, unknown> & { disputeId: string } }) => {
       if (records.has(data.disputeId)) {
         const err = new Error("Unique constraint") as Error & { code?: string };
         err.code = "P2002";
         throw err;
       }
-      const row = { id: "res_1", ...data };
+      const row: DisputeResolutionRecord = { id: "res_1", ...data };
       records.set(data.disputeId, row);
       return row;
     });
@@ -88,6 +91,7 @@ describe("Immutable dispute resolution records (#533)", () => {
       resolvedAt: new Date("2026-12-18T00:00:00.000Z"),
     });
 
+    if (!first) throw new Error("expected resolution record");
     expect(createSpy).toHaveBeenCalledTimes(1);
     expect(first.clientShareBase).toBe("40000000");
     expect(first.freelancerShareBase).toBe("60000000");
@@ -109,6 +113,7 @@ describe("Immutable dispute resolution records (#533)", () => {
       resolvedAt: new Date("2026-12-18T01:00:00.000Z"),
     });
 
+    if (!replay) throw new Error("expected replayed resolution record");
     expect(createSpy).toHaveBeenCalledTimes(1);
     expect(replay.txHash).toBe("tx_abc");
     expect(replay.clientShareBase).toBe("40000000");
@@ -184,7 +189,7 @@ describe("Immutable dispute resolution records (#533)", () => {
         headers: { Authorization: `Bearer ${await tokenFor(CLIENT)}` },
       });
       expect(clientRes.status).toBe(200);
-      const body = (await clientRes.json()) as any;
+      const body = (await clientRes.json()) as { rationale?: string };
       expect(body.rationale).toBe("Split 40/60");
 
       const arbRes = await fetch(`${baseUrl}/api/disputes/d_1/resolution`, {

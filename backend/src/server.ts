@@ -12,7 +12,7 @@ import {
 } from "./lib/cleanup";
 import { startArchiveJob } from "./lib/archiver";
 import { IndexerLeaseManager, createPrismaLeaseStore } from "./lib/indexerLease";
-import { startWebhookRetryWorker } from "./lib/webhooks";
+import { startWebhookRetryWorker, type WebhookStore } from "./lib/webhooks";
 import { startReconciliationJob } from "./lib/reconciliation";
 import { startReminderJob, type ReminderDb } from "./lib/reminderJob";
 import {
@@ -138,7 +138,7 @@ async function main() {
 
   // Automated webhook delivery retry worker with exponential backoff (issue #379)
   const webhookRetry = startWebhookRetryWorker({
-    store: prisma,
+    store: prisma as unknown as WebhookStore,
   });
 
   // Periodic on-chain vs database reconciliation (#503). Only runs when at

@@ -57,8 +57,15 @@
  */
 
 import type { Prisma, PrismaClient } from "@prisma/client";
+import { randomUUID } from "node:crypto";
 import { rpc as SorobanRpc, xdr } from "@stellar/stellar-sdk";
-import type { DisputeStatus, JobStatus, MilestoneStatus, NotificationType } from "@prisma/client";
+import type {
+  DisputeStatus,
+  JobStatus,
+  Milestone,
+  MilestoneStatus,
+  NotificationType,
+} from "@prisma/client";
 import { recordImmutableDisputeResolution } from "./lib/disputeResolution";
 import { config } from "./config";
 import { prisma } from "./db";
@@ -75,9 +82,11 @@ import {
 import {
   notifyEscrowRefunded,
   maskAddresses,
+  type NotificationJob,
 } from "./lib/notifications";
 import { invalidateFreelancerDirectory } from "./lib/cache";
 import { dispatchWebhooksForEvent } from "./lib/webhooks";
+import { logger, runWithContext } from "./lib/logger";
 import {
   checkIndexerLagAlert,
   checkRetentionWindowAlert,
@@ -85,10 +94,6 @@ import {
   type RetentionGapInfo,
 } from "./lib/alerts";
 import { IndexerLeaseManager, createPrismaLeaseStore } from "./lib/indexerLease";
-import {
-  buildApprovalProgress,
-  mapChainDisputeStatus,
-} from "./lib/disputeStatus";
 import { fetchOnChainDispute } from "./lib/disputeVerification";
 import { getSloSample } from "./lib/slo";
 
@@ -194,48 +199,43 @@ export interface CursorStore {
  * test can drive a whole event sequence against an in-memory fake and assert the
  * resulting job / milestone / dispute rows without a database.
  */
+interface MilestoneReleaseAuditModel {
+  upsert?(args: {
+    where: { eventId: string };
+    create: Record<string, unknown>;
+    update: Record<string, never>;
+  }): Promise<unknown>;
+  create?(args: { data: Record<string, unknown> }): Promise<unknown>;
+}
+
 export interface IndexerStore {
   job: Pick<PrismaClient["job"], "findUnique" | "update" | "updateMany">;
   milestone: Pick<PrismaClient["milestone"], "update" | "updateMany">;
-  dispute: Pick<PrismaClient["dispute"], "updateMany" | "upsert"> & {
-    findFirst?(args: any): Promise<any>;
-    findUnique?(args: any): Promise<any>;
-    findMany?(args: any): Promise<any>;
-    update?(args: any): Promise<any>;
-  };
+  dispute: Pick<
+    PrismaClient["dispute"],
+    "updateMany" | "upsert" | "findFirst" | "findUnique" | "findMany" | "update"
+  >;
   /** Rating slice, shaped like `RatedStores` so `applyRatedEvent` accepts it. */
   user: RatedStores["user"];
   rating: RatedStores["rating"];
   chainEvent?: Pick<PrismaClient["chainEvent"], "upsert">;
   webhookSubscription?: Pick<PrismaClient["webhookSubscription"], "findMany">;
   // Optional newer models so narrow test fakes remain valid (#501-#504).
-  disputeConfigState?: {
-    findUnique?(args: any): Promise<any>;
-    upsert?(args: any): Promise<any>;
-    update?(args: any): Promise<any>;
-  };
-  configEvent?: {
-    upsert?(args: any): Promise<any>;
-    create?(args: any): Promise<any>;
-  };
-  disputeApproval?: {
-    upsert?(args: any): Promise<any>;
-    create?(args: any): Promise<any>;
-    deleteMany?(args: any): Promise<any>;
-  };
-  disputeFindMany?: (...args: any[]) => Promise<any>;
-  milestoneRelease?: {
-    upsert?(args: any): Promise<any>;
-    create?(args: any): Promise<any>;
-  };
-  indexerProcessedEvent?: {
-    findUnique?(args: any): Promise<any>;
-    upsert?(args: any): Promise<any>;
-    create?(args: any): Promise<any>;
-  };
-  notification?: Pick<PrismaClient["notification"], "create"> & {
-    findUnique?(args: any): Promise<any>;
-  };
+  disputeConfigState?: Pick<
+    PrismaClient["disputeConfigState"],
+    "findUnique" | "upsert" | "update"
+  >;
+  configEvent?: Pick<PrismaClient["contractConfigEvent"], "upsert" | "create">;
+  disputeApproval?: Pick<
+    PrismaClient["disputeApproval"],
+    "upsert" | "create" | "deleteMany"
+  >;
+  milestoneRelease?: MilestoneReleaseAuditModel;
+  indexerProcessedEvent?: Pick<
+    PrismaClient["indexerProcessedEvent"],
+    "findUnique" | "upsert" | "create"
+  >;
+  notification?: Pick<PrismaClient["notification"], "create" | "findUnique">;
 }
 
 export function startIndexer() {
@@ -724,7 +724,7 @@ export async function retryDeadLetters(options?: RetryDeadLettersOptions): Promi
   const ownerId = options?.ownerId ?? `retry-${process.pid}-${now.getTime()}-${Math.random().toString(36).slice(2)}`;
   const claimTtlMs = options?.claimTtlMs ?? 5 * 60_000;
   const claimStaleBefore = new Date(now.getTime() - claimTtlMs);
-  const deadLetterModel = (prisma as any).indexerDeadLetter;
+  const deadLetterModel = prisma.indexerDeadLetter;
   const supportsClaims = typeof deadLetterModel?.updateMany === "function";
 
   let succeeded = 0;
@@ -751,7 +751,7 @@ export async function retryDeadLetters(options?: RetryDeadLettersOptions): Promi
 
     try {
       const event = restoreDeadLetterEvent(row.eventPayload);
-      await dispatchEvent(event, options?.store ?? prisma);
+      await dispatchEvent(event, options?.store ?? (prisma as unknown as IndexerStore));
       await prisma.indexerDeadLetter.delete({ where: { id: row.id } });
       succeeded++;
       logger.info(`Successfully retried dead-letter event ${row.id}`, { event: "indexer_dead_letter_retried", deadLetterId: row.id });
@@ -882,7 +882,7 @@ export const EVENT_TOPIC_FIELDS: Record<string, string[]> = {
  */
 export async function dispatchEvent(
   event: ContractEventLike,
-  store: IndexerStore = prisma,
+  store: IndexerStore = prisma as unknown as IndexerStore,
 ): Promise<void> {
   const name = decodeEventName(event);
   if (!name || !KNOWN_EVENTS.has(name)) return; // unknown events are ignored
@@ -1003,8 +1003,8 @@ export async function dispatchEvent(
       } else if (claims.create) {
         await claims.create({ data: claimData });
       }
-    } catch (err: any) {
-      if (err?.code !== "P2002") {
+    } catch (err: unknown) {
+      if (!isUniqueConstraintError(err)) {
         console.error(`[indexer] could not claim processed event ${eventKey}`, err);
       }
     }
@@ -1017,6 +1017,10 @@ export async function dispatchEvent(
   } catch (err) {
     console.error(`[indexer] failed to dispatch webhooks for event ${name}:`, err);
   }
+}
+
+function isUniqueConstraintError(err: unknown): boolean {
+  return (err as { code?: string } | null)?.code === "P2002";
 }
 
 function asBigInt(value: unknown): bigint | null {
@@ -1204,7 +1208,7 @@ async function notifyParticipants(
 ): Promise<boolean> {
   try {
     if (config.NODE_ENV === "test") return false;
-    const notificationModel = (options.store?.notification ?? prisma.notification) as any;
+    const notificationModel = options.store?.notification ?? prisma.notification;
     if (!notificationModel?.create) return false;
     // A custom fake job store without its own notification store would fall
     // through to the real database; skip rather than sending phantom writes.
@@ -1248,8 +1252,8 @@ async function notifyParticipants(
             },
           });
           created++;
-        } catch (err: any) {
-          if (err?.code !== "P2002") throw err;
+        } catch (err: unknown) {
+          if (!isUniqueConstraintError(err)) throw err;
         }
       }),
     );
@@ -1344,10 +1348,7 @@ export interface MilestoneReleaseStores {
       };
     }): Promise<unknown>;
   };
-  milestoneRelease?: {
-    upsert?(args: any): Promise<any>;
-    create?(args: any): Promise<any>;
-  };
+  milestoneRelease?: MilestoneReleaseAuditModel;
 }
 
 /** The job row `handleMilestoneReleased` loads, milestones included. */
@@ -1458,8 +1459,8 @@ export async function handleMilestoneReleased(
       } else if (store.milestoneRelease.create) {
         await store.milestoneRelease.create({ data: row });
       }
-    } catch (err: any) {
-      if (err?.code !== "P2002") throw err;
+    } catch (err: unknown) {
+      if (!isUniqueConstraintError(err)) throw err;
     }
   }
 
@@ -1487,7 +1488,7 @@ export interface DisputeLifecycleStores {
     findUnique(args: {
       where: { escrowId: bigint };
       include?: unknown;
-    }): Promise<{ id: string; title?: string; client?: any; freelancer?: any } | null>;
+    }): Promise<(Partial<NotificationJob> & { id: string }) | null>;
     updateMany(args: {
       where: { escrowId: bigint };
       data: { status: JobStatus };
@@ -1585,8 +1586,11 @@ export async function handleResolved(
 
   // Load the linked dispute where the store supports it, so replay detection,
   // prior partial releases and notification dedupe have durable state (#502).
-  let existingDispute: any = null;
-  const disputeModel = store.dispute as any;
+  type ApprovedDispute = Partial<
+    Prisma.DisputeGetPayload<{ include: { job: true; approvals: true } }>
+  > & { id: string };
+  let existingDispute: ApprovedDispute | null = null;
+  const disputeModel = store.dispute;
   try {
     if (typeof disputeModel.findFirst === "function") {
       existingDispute = await disputeModel.findFirst({
@@ -1595,7 +1599,7 @@ export async function handleResolved(
       });
     } else if (typeof disputeModel.findUnique === "function") {
       existingDispute = await disputeModel.findUnique({
-        where: { job: { escrowId } },
+        where: { job: { escrowId } } as unknown as Prisma.DisputeWhereUniqueInput,
         include: { approvals: true },
       });
     }
@@ -1615,10 +1619,10 @@ export async function handleResolved(
     existingDispute?.status === "RESOLVED" || existingDispute?.resolutionEventId != null;
 
   let decimals = 7;
-  let milestones: Array<any> = [];
+  let milestones: Milestone[] = [];
   if (job) {
     decimals = ASSETS[String(job.asset).toUpperCase()]?.decimals ?? 7;
-    milestones = Array.isArray((job as any).milestones) ? (job as any).milestones : [];
+    milestones = Array.isArray(job.milestones) ? job.milestones : [];
   }
 
   const clientBase = asBigInt(data.client_share);
@@ -1651,7 +1655,7 @@ export async function handleResolved(
   const resolvedAt = new Date();
   await store.job.updateMany({ where: { escrowId }, data: { status: "COMPLETED" } });
 
-  const disputeData: Record<string, unknown> = {
+  const disputeData: Prisma.DisputeUpdateManyMutationInput = {
     status: "RESOLVED",
     resolvedAt,
   };
@@ -1674,14 +1678,16 @@ export async function handleResolved(
   }
   await store.dispute.updateMany({
     where: { job: { escrowId } },
-    data: disputeData as any,
+    data: disputeData,
   });
 
   if (existingDispute?.id && hasShares) {
     const approvers = Array.isArray(existingDispute.approvals)
-      ? existingDispute.approvals.map((a: { arbitrator: string }) => a.arbitrator)
+      ? existingDispute.approvals.map((a) => a.arbitrator)
       : (existingDispute.approvedBy ?? []);
-    await recordImmutableDisputeResolution(store as any, {
+    await recordImmutableDisputeResolution(
+      store as unknown as Parameters<typeof recordImmutableDisputeResolution>[0],
+      {
       disputeId: existingDispute.id,
       contractDisputeId: existingDispute.onChainId ?? null,
       txHash: event?.txHash ?? existingDispute.resolvedTxHash ?? null,
@@ -1719,7 +1725,7 @@ export async function handleResolved(
           ...(preservedPrior !== undefined
             ? { preResolutionReleasedAmount: preservedPrior }
             : {}),
-        } as any,
+        },
       });
     }
   }
@@ -1734,14 +1740,14 @@ export async function handleResolved(
       "RESOLVED",
       "Dispute Resolved",
       `The dispute has been resolved.${shareSummary}`,
-      store.job as any,
+      store.job,
       { dedupeKey: `dispute-resolved:${escrowId}`, store },
     );
     if (notified && existingDispute?.id) {
       try {
         await store.dispute.updateMany({
           where: { job: { escrowId } },
-          data: { resolutionNotified: true } as any,
+          data: { resolutionNotified: true },
         });
       } catch {
         // Best-effort flag update; dedupeKey still prevents duplicate sends.
@@ -1767,6 +1773,7 @@ export interface MilestoneSettlementStores {
         index: number;
         status: MilestoneStatus;
         amount: { toString(): string } | string | number;
+        releasedAmount?: { toString(): string } | string | number | null;
         releaseEventIds?: string[];
       }>;
     } | null>;
@@ -1787,10 +1794,7 @@ export interface MilestoneSettlementStores {
       };
     }): Promise<unknown>;
   };
-  milestoneRelease?: {
-    upsert?(args: any): Promise<any>;
-    create?(args: any): Promise<any>;
-  };
+  milestoneRelease?: MilestoneReleaseAuditModel;
 }
 
 /**
@@ -1854,7 +1858,7 @@ async function settleMilestoneToClient(
   const nextEventIds = event?.id
     ? [...new Set([...(milestone.releaseEventIds ?? []), event.id])]
     : milestone.releaseEventIds;
-  const priorReleased = String((milestone as any).releasedAmount ?? "0");
+  const priorReleased = String(milestone.releasedAmount ?? "0");
 
   await store.milestone.update({
     where: { id: milestone.id },
@@ -1868,7 +1872,7 @@ async function settleMilestoneToClient(
       ...(priorReleased !== "0"
         ? { preResolutionReleasedAmount: priorReleased }
         : {}),
-    } as any,
+    },
   });
 
   if (event?.id && store.milestoneRelease) {
@@ -1890,8 +1894,8 @@ async function settleMilestoneToClient(
       } else if (store.milestoneRelease.create) {
         await store.milestoneRelease.create({ data: row });
       }
-    } catch (err: any) {
-      if (err?.code !== "P2002") throw err;
+    } catch (err: unknown) {
+      if (!isUniqueConstraintError(err)) throw err;
     }
   }
 
@@ -1965,7 +1969,9 @@ export async function handleRefunded(
       where: { escrowId },
       include: { client: true, freelancer: true },
     });
-    if (job && job.title) await notifyEscrowRefunded(job as any);
+    if (job && job.title) {
+      await notifyEscrowRefunded({ ...job, title: job.title });
+    }
   } catch (notifyErr) {
     console.error("[notifications] Failed to send refund notification:", notifyErr);
   }
@@ -2093,7 +2099,9 @@ function jsonSafe(value: unknown): unknown {
   }
 }
 
-async function readDisputeConfig(store: IndexerStore): Promise<any | null> {
+async function readDisputeConfig(
+  store: IndexerStore,
+): Promise<Prisma.DisputeConfigStateGetPayload<object> | null> {
   const model = store.disputeConfigState;
   if (typeof model?.findUnique !== "function") return null;
   try {
@@ -2110,11 +2118,18 @@ async function writeDisputeConfig(store: IndexerStore, data: Record<string, unkn
     if (typeof model.upsert === "function") {
       await model.upsert({
         where: { id: "main" },
-        create: { id: "main", panelVersion: 0, ...data },
-        update: data,
+        create: {
+          id: "main",
+          panelVersion: 0,
+          ...data,
+        } as Prisma.DisputeConfigStateUncheckedCreateInput,
+        update: data as Prisma.DisputeConfigStateUpdateInput,
       });
     } else if (typeof model.update === "function") {
-      await model.update({ where: { id: "main" }, data });
+      await model.update({
+        where: { id: "main" },
+        data: data as Prisma.DisputeConfigStateUpdateInput,
+      });
     }
   } catch (err) {
     console.error("[indexer] could not persist dispute config state", err);
@@ -2130,13 +2145,13 @@ async function recordConfigEvent(
   const model = store.configEvent;
   if (!model) return;
   const id = event?.id ?? `${event?.ledger ?? 0}-${eventName}`;
-  const row = {
+  const row: Prisma.ContractConfigEventUncheckedCreateInput = {
     id,
     eventName,
-    contractId: (event as any)?.contractId ?? null,
+    contractId: (event as { contractId?: string | null } | undefined)?.contractId ?? null,
     ledger: event?.ledger ?? 0,
     txHash: event?.txHash ?? null,
-    payload: jsonSafe(data) as any,
+    payload: jsonSafe(data) as Prisma.InputJsonValue,
   };
   try {
     if (typeof model.upsert === "function") {
@@ -2144,8 +2159,8 @@ async function recordConfigEvent(
     } else if (typeof model.create === "function") {
       await model.create({ data: row });
     }
-  } catch (err: any) {
-    if (err?.code !== "P2002") {
+  } catch (err: unknown) {
+    if (!isUniqueConstraintError(err)) {
       console.error("[indexer] could not store contract config audit event", err);
     }
   }
@@ -2180,9 +2195,11 @@ export async function handleApproved(
   const arbitrator = asAddress(data.arbitrator);
   if (disputeId === null || arbitrator === null) return;
 
-  const disputeModel = db.dispute as any;
-  let dispute: any = null;
-  let lookupThrew = false;
+  type ApprovedDispute = Partial<
+    Prisma.DisputeGetPayload<{ include: { job: true; approvals: true } }>
+  > & { id: string };
+  const disputeModel = db.dispute;
+  let dispute: ApprovedDispute | null = null;
   try {
     if (typeof disputeModel?.findFirst === "function") {
       dispute = await disputeModel.findFirst({
@@ -2196,8 +2213,7 @@ export async function handleApproved(
         select: { id: true },
       });
     }
-  } catch (err) {
-    lookupThrew = true;
+  } catch {
     dispute = null;
   }
   if (!dispute) {
@@ -2222,21 +2238,28 @@ export async function handleApproved(
   const eventId =
     event?.id ?? `${ledger}-approved-${disputeId}-${panelVersion}-${arbitrator}`;
 
-  const approvalModel = (db as any).disputeApproval;
+  const approvalModel = db.disputeApproval;
   if (approvalModel) {
-    const common: Record<string, unknown> = {
+    const shareFields = {
       ...(clientShare !== null ? { clientShare: clientShare.toString() } : {}),
       ...(freelancerShare !== null ? { freelancerShare: freelancerShare.toString() } : {}),
+    };
+    const eventFields = {
       eventId,
       txHash: event?.txHash ?? null,
       ledger: BigInt(ledger),
       approvedAt,
     };
-    const createRow: Record<string, unknown> = {
+    const common: Prisma.DisputeApprovalUncheckedUpdateInput = {
+      ...shareFields,
+      ...eventFields,
+    };
+    const createRow: Prisma.DisputeApprovalUncheckedCreateInput = {
       disputeId: dispute.id,
       panelVersion,
       arbitrator,
-      ...common,
+      ...shareFields,
+      ...eventFields,
     };
     try {
       if (typeof approvalModel.upsert === "function") {
@@ -2254,8 +2277,8 @@ export async function handleApproved(
       } else if (typeof approvalModel.create === "function") {
         await approvalModel.create({ data: createRow });
       }
-    } catch (err: any) {
-      if (err?.code !== "P2002") {
+    } catch (err: unknown) {
+      if (!isUniqueConstraintError(err)) {
         console.error("[indexer] could not persist dispute approval vote", err);
       }
     }
@@ -2281,8 +2304,8 @@ export async function handleApproved(
         : currentApproved.length) + 1;
     const nextApproved = [...currentApproved, arbitrator];
     const wasRaised = dispute.status === "RAISED";
-    const updateData: Record<string, unknown> = {
-      status: wasRaised ? "UNDER_REVIEW" : dispute.status,
+    const updateData: Prisma.DisputeUpdateManyMutationInput = {
+      status: wasRaised ? "UNDER_REVIEW" : (dispute.status ?? undefined),
       approvalCount: nextCount,
       approvedBy: nextApproved,
       approvalThreshold: threshold,
@@ -2298,7 +2321,10 @@ export async function handleApproved(
     };
     try {
       if (typeof disputeModel.update === "function") {
-        await disputeModel.update({ where: { id: dispute.id }, data: updateData });
+        await disputeModel.update({
+          where: { id: dispute.id },
+          data: updateData as Prisma.DisputeUpdateInput,
+        });
       } else if (typeof disputeModel.updateMany === "function") {
         await disputeModel.updateMany({ where: { id: dispute.id }, data: updateData });
       }
@@ -2328,8 +2354,8 @@ export async function handleThresholdUpdated(
     await store.dispute.updateMany({
       where: {
         status: { in: ["RAISED", "UNDER_REVIEW"] as DisputeStatus[] },
-      } as any,
-      data: { approvalThreshold: threshold } as any,
+      },
+      data: { approvalThreshold: threshold },
     });
   } catch {
     // Open-dispute propagation is best-effort; new approvals read config state.
@@ -2390,7 +2416,7 @@ export async function handleArbitratorRemoved(
     await store.dispute.updateMany({
       where: {
         status: { in: ["RAISED", "UNDER_REVIEW"] as DisputeStatus[] },
-      } as any,
+      },
       data: {
         approvalCount: 0,
         approvedBy: [],
@@ -2398,7 +2424,7 @@ export async function handleArbitratorRemoved(
         ...(existing?.threshold !== null && existing?.threshold !== undefined
           ? { approvalThreshold: Number(existing.threshold) }
           : {}),
-      } as any,
+      },
     });
   } catch {
     // Best-effort as above.

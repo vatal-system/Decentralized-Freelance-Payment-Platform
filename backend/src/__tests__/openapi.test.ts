@@ -133,7 +133,14 @@ describe("OpenAPI document", () => {
       content: { "application/json": { schema: Record<string, unknown> } };
     };
     const schema = body.content["application/json"].schema as {
-      properties: Record<string, any>;
+      properties: Record<
+        string,
+        {
+          default?: unknown;
+          minItems?: number;
+          items?: { properties?: { amount?: { anyOf?: unknown[] } } };
+        }
+      >;
       required: string[];
     };
 
@@ -142,7 +149,9 @@ describe("OpenAPI document", () => {
     expect(schema.properties.asset.default).toBe("USDC");
     expect(schema.properties.milestones.minItems).toBe(1);
     // `amount` is a union of a positive number and an exact decimal string.
-    expect(schema.properties.milestones.items.properties.amount.anyOf).toHaveLength(2);
+    expect(
+      schema.properties.milestones.items!.properties!.amount!.anyOf,
+    ).toHaveLength(2);
   });
 
   it("documents standard rate limit header components (issue #262)", async () => {
@@ -159,16 +168,26 @@ describe("OpenAPI document", () => {
 
   it("documents HTTP 429 response schemas and rate limit headers on sensitive routes (issue #262)", async () => {
     const { openApiDocument } = await import("../openapi");
-    const challengeResponses = openApiDocument.paths["/api/users/challenge"].get!.responses as Record<string, any>;
+    type ResponseDoc = {
+      headers: Record<string, unknown>;
+      content?: { "application/json"?: { schema?: unknown } };
+    };
+    const challengeResponses = openApiDocument.paths["/api/users/challenge"].get!.responses as Record<
+      string,
+      ResponseDoc
+    >;
     expect(challengeResponses["429"]).toBeDefined();
     expect(challengeResponses["429"].headers["Retry-After"]).toBeDefined();
     expect(challengeResponses["429"].headers["RateLimit-Limit"]).toBeDefined();
     expect(challengeResponses["200"].headers["RateLimit-Remaining"]).toBeDefined();
 
-    const authResponses = openApiDocument.paths["/api/users/auth"].post!.responses as Record<string, any>;
+    const authResponses = openApiDocument.paths["/api/users/auth"].post!.responses as Record<
+      string,
+      ResponseDoc
+    >;
     expect(authResponses["429"]).toBeDefined();
     expect(authResponses["429"].headers["Retry-After"]).toBeDefined();
-    expect(authResponses["429"].content["application/json"].schema).toBeDefined();
+    expect(authResponses["429"].content?.["application/json"]?.schema).toBeDefined();
   });
 
   it("serves the Swagger UI explorer at /api/docs", async () => {

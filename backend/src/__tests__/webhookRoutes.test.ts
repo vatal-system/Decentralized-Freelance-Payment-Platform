@@ -1,5 +1,9 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import express from "express";
+import express, {
+  type NextFunction,
+  type Request as ExpressRequest,
+  type Response as ExpressResponse,
+} from "express";
 import type { Server } from "node:http";
 
 const h = vi.hoisted(() => ({
@@ -14,7 +18,7 @@ const h = vi.hoisted(() => ({
 }));
 
 vi.mock("../middleware/auth", () => ({
-  requireAuth: (req: any, res: any, next: any) => {
+  requireAuth: (req: ExpressRequest, res: ExpressResponse, next: NextFunction) => {
     const userId = req.headers["x-test-user"];
     if (typeof userId !== "string" || userId.length === 0) {
       return res.status(401).json({ error: { code: "UNAUTHORIZED", message: "Authentication required" } });

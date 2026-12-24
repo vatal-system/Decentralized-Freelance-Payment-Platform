@@ -25,27 +25,55 @@ export interface ImmutableResolutionInput {
  * replay, concurrent confirm + indexer, or retries) return the existing record
  * without mutating shares, transaction provenance, approvers, or rationale.
  */
+export interface DisputeResolutionRecord {
+  id?: string;
+  disputeId?: string;
+  txHash?: string | null;
+  clientShareBase?: string;
+  freelancerShareBase?: string;
+  approvers?: string[];
+  rationale?: string | null;
+  evidenceSnapshot?: unknown[];
+  [key: string]: unknown;
+}
+
+interface EvidenceSnapshotRow {
+  id: string;
+  authorId: string;
+  note?: string | null;
+  fileName?: string | null;
+  fileType?: string | null;
+  checksum?: string | null;
+  createdAt: Date | string;
+}
+
+interface ApprovalSnapshotRow {
+  arbitrator: string;
+}
+
 export async function recordImmutableDisputeResolution(
   store: {
     disputeResolution?: {
-      findUnique?: (args: { where: { disputeId: string } }) => Promise<any>;
-      create?: (args: any) => Promise<any>;
+      findUnique?(args: { where: { disputeId: string } }): Promise<unknown>;
+      create?(args: { data: unknown }): Promise<unknown>;
     };
     disputeEvidence?: {
-      findMany?: (args: any) => Promise<any[]>;
+      findMany?(args: unknown): Promise<unknown>;
     };
     disputeApproval?: {
-      findMany?: (args: any) => Promise<any[]>;
+      findMany?(args: unknown): Promise<unknown>;
     };
   },
   input: ImmutableResolutionInput,
-): Promise<any | null> {
+): Promise<DisputeResolutionRecord | null> {
   const model = store.disputeResolution;
   if (!model || typeof model.findUnique !== "function" || typeof model.create !== "function") {
     return null;
   }
 
-  const existing = await model.findUnique({ where: { disputeId: input.disputeId } });
+  const existing = (await model.findUnique({ where: { disputeId: input.disputeId } })) as
+    | DisputeResolutionRecord
+    | null;
   if (existing) {
     return existing;
   }
@@ -53,7 +81,7 @@ export async function recordImmutableDisputeResolution(
   let evidenceSnapshot: unknown[] = [];
   if (typeof store.disputeEvidence?.findMany === "function") {
     try {
-      const rows = await store.disputeEvidence.findMany({
+      const rows = (await store.disputeEvidence.findMany({
         where: { disputeId: input.disputeId },
         orderBy: [{ createdAt: "asc" }, { id: "asc" }],
         select: {
@@ -65,7 +93,7 @@ export async function recordImmutableDisputeResolution(
           checksum: true,
           createdAt: true,
         },
-      });
+      })) as EvidenceSnapshotRow[];
       evidenceSnapshot = rows.map((row) => ({
         id: row.id,
         authorId: row.authorId,
@@ -84,11 +112,11 @@ export async function recordImmutableDisputeResolution(
   let approvers = input.approvers ?? [];
   if (approvers.length === 0 && typeof store.disputeApproval?.findMany === "function") {
     try {
-      const rows = await store.disputeApproval.findMany({
+      const rows = (await store.disputeApproval.findMany({
         where: { disputeId: input.disputeId },
         orderBy: { approvedAt: "asc" },
         select: { arbitrator: true },
-      });
+      })) as ApprovalSnapshotRow[];
       approvers = [...new Set(rows.map((r) => String(r.arbitrator)))];
     } catch {
       approvers = [];
@@ -96,7 +124,7 @@ export async function recordImmutableDisputeResolution(
   }
 
   try {
-    return await model.create({
+    return (await model.create({
       data: {
         disputeId: input.disputeId,
         contractDisputeId: input.contractDisputeId ?? null,
@@ -115,11 +143,13 @@ export async function recordImmutableDisputeResolution(
         evidenceSnapshot,
         resolvedAt: input.resolvedAt,
       },
-    });
+    })) as DisputeResolutionRecord;
   } catch (err: unknown) {
     const code = (err as { code?: string } | null)?.code;
     if (code === "P2002") {
-      return model.findUnique({ where: { disputeId: input.disputeId } });
+      return (await model.findUnique({
+        where: { disputeId: input.disputeId },
+      })) as DisputeResolutionRecord | null;
     }
     throw err;
   }

@@ -96,9 +96,17 @@ async function tokenFor(address: string): Promise<string> {
     .sign(new TextEncoder().encode(process.env.JWT_SECRET));
 }
 
-async function get(path: string) {
+type JobsResponse = {
+  data: Array<{ id: string }>;
+  pagination: Record<string, unknown>;
+  disputes: Array<{ onChainId?: string }>;
+  error?: { message?: string };
+  [key: string]: unknown;
+};
+
+async function get<T = JobsResponse>(path: string) {
   const res = await fetch(`${baseUrl}/api/jobs${path}`);
-  return { status: res.status, body: (await res.json()) as any };
+  return { status: res.status, body: (await res.json()) as T };
 }
 
 async function getAuthed(path: string, address = CLIENT) {
@@ -106,7 +114,10 @@ async function getAuthed(path: string, address = CLIENT) {
     headers: { Authorization: `Bearer ${await tokenFor(address)}` },
   });
   const text = await res.text();
-  return { status: res.status, body: text ? (JSON.parse(text) as any) : null };
+  return {
+    status: res.status,
+    body: (text ? JSON.parse(text) : {}) as JobsResponse,
+  };
 }
 
 async function post(body: unknown, address = CLIENT) {
@@ -118,7 +129,7 @@ async function post(body: unknown, address = CLIENT) {
     },
     body: JSON.stringify(body),
   });
-  return { status: res.status, body: (await res.json()) as any };
+  return { status: res.status, body: (await res.json()) as JobsResponse };
 }
 
 async function sendWithToken(method: string, path: string, address = CLIENT) {
@@ -127,7 +138,10 @@ async function sendWithToken(method: string, path: string, address = CLIENT) {
     headers: { Authorization: `Bearer ${await tokenFor(address)}` },
   });
   const text = await res.text();
-  return { status: res.status, body: text ? (JSON.parse(text) as any) : null };
+  return {
+    status: res.status,
+    body: (text ? JSON.parse(text) : {}) as JobsResponse,
+  };
 }
 
 const validJob = () => ({
@@ -138,7 +152,7 @@ const validJob = () => ({
 
 describe("GET /api/jobs/tags", () => {
   it("serves the curated taxonomy", async () => {
-    const res = await get("/tags");
+    const res = await get<Array<{ slug: string; category: string; label: string }>>("/tags");
 
     expect(res.status).toBe(200);
     expect(res.body).toHaveLength(SKILL_TAGS.length);
@@ -264,7 +278,7 @@ describe("GET /api/jobs/saved", () => {
     const res = await getAuthed("/saved", CLIENT);
 
     expect(res.status).toBe(200);
-    expect(res.body.data.map((job: any) => job.id)).toEqual(["job_1", "job_2"]);
+    expect(res.body.data.map((job) => job.id)).toEqual(["job_1", "job_2"]);
     // Scoped to the caller, and the job comes back with its relations so the
     // dashboard can render it like any other row.
     expect(h.savedJob.findMany.mock.calls[0][0]).toMatchObject({

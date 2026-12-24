@@ -139,7 +139,7 @@ describe("Job Proposals API (Issue #63)", () => {
         body: JSON.stringify({ coverLetter: "I want to apply to my own job" }),
       });
       expect(res.status).toBe(400);
-      const json = (await res.json()) as any;
+      const json = (await res.json()) as { error?: { message?: string } };
       expect(json.error?.message ?? json.error).toMatch(/client cannot apply/i);
     });
 
@@ -161,7 +161,7 @@ describe("Job Proposals API (Issue #63)", () => {
         body: JSON.stringify({ coverLetter: "Let me do this job please" }),
       });
       expect(res.status).toBe(400);
-      const json = (await res.json()) as any;
+      const json = (await res.json()) as { error?: { message?: string } };
       expect(json.error?.message ?? json.error).toMatch(/not open for proposals/i);
     });
 
@@ -200,7 +200,7 @@ describe("Job Proposals API (Issue #63)", () => {
       });
 
       expect(res.status).toBe(201);
-      const json = (await res.json()) as any;
+      const json = (await res.json()) as { id?: string; status?: string };
       expect(json.id).toBe("proposal_1");
       expect(json.status).toBe("PENDING");
       expect(h.proposal.create).toHaveBeenCalledWith(
@@ -360,8 +360,7 @@ describe("Job Proposals API (Issue #63)", () => {
         id: "user_freelancer_id",
         stellarAddress: FREELANCER,
       });
-      const p2002Error: any = new Error("Unique constraint failed");
-      p2002Error.code = "P2002";
+      const p2002Error = Object.assign(new Error("Unique constraint failed"), { code: "P2002" });
       h.proposal.create.mockRejectedValue(p2002Error);
 
       const res = await fetch(`${baseUrl}/api/jobs/job_1/proposals`, {
@@ -376,7 +375,7 @@ describe("Job Proposals API (Issue #63)", () => {
       });
 
       expect(res.status).toBe(409);
-      const json = (await res.json()) as any;
+      const json = (await res.json()) as { error?: { message?: string } };
       expect(json.error?.message ?? json.error).toMatch(/already applied/i);
     });
   });
@@ -418,7 +417,7 @@ describe("Job Proposals API (Issue #63)", () => {
         headers: { Authorization: `Bearer ${token}` },
       });
       expect(res.status).toBe(200);
-      const json = (await res.json()) as any;
+      const json = (await res.json()) as unknown[];
       expect(json).toHaveLength(2);
       expect(h.proposal.findMany).toHaveBeenCalledWith({
         where: { jobId: "job_1" },
@@ -436,7 +435,7 @@ describe("Job Proposals API (Issue #63)", () => {
         headers: { Authorization: `Bearer ${token}` },
       });
       expect(res.status).toBe(200);
-      const json = (await res.json()) as any;
+      const json = (await res.json()) as unknown[];
       expect(json).toHaveLength(1);
       expect(h.proposal.findMany).toHaveBeenCalledWith({
         where: { jobId: "job_1", freelancer: { stellarAddress: FREELANCER } },
@@ -494,9 +493,11 @@ describe("Job Proposals API (Issue #63)", () => {
       });
 
       expect(res.status).toBe(200);
-      const json = (await res.json()) as any;
+      const json = (await res.json()) as {
+        proposals: Array<{ id: string; coverLetter?: string }>;
+      };
       expect(json.proposals).toHaveLength(2);
-      expect(json.proposals.map((p: any) => p.id)).toEqual(["prop_1", "prop_2"]);
+      expect(json.proposals.map((p) => p.id)).toEqual(["prop_1", "prop_2"]);
     });
 
     it("restricts a competing freelancer to only view their own proposal", async () => {
@@ -508,11 +509,13 @@ describe("Job Proposals API (Issue #63)", () => {
       });
 
       expect(res.status).toBe(200);
-      const json = (await res.json()) as any;
+      const json = (await res.json()) as {
+        proposals: Array<{ id: string; coverLetter?: string }>;
+      };
       expect(json.proposals).toHaveLength(1);
       expect(json.proposals[0].id).toBe("prop_1");
       expect(json.proposals[0].coverLetter).toBe("Freelancer 1 proposal details");
-      expect(json.proposals.some((p: any) => p.id === "prop_2")).toBe(false);
+      expect(json.proposals.some((p) => p.id === "prop_2")).toBe(false);
     });
 
     it("returns an empty proposals list to an authenticated user who has not applied", async () => {
@@ -525,7 +528,7 @@ describe("Job Proposals API (Issue #63)", () => {
       });
 
       expect(res.status).toBe(200);
-      const json = (await res.json()) as any;
+      const json = (await res.json()) as { proposals: unknown[] };
       expect(json.proposals).toEqual([]);
     });
 
@@ -535,7 +538,7 @@ describe("Job Proposals API (Issue #63)", () => {
       const res = await fetch(`${baseUrl}/api/jobs/job_1`);
 
       expect(res.status).toBe(200);
-      const json = (await res.json()) as any;
+      const json = (await res.json()) as { proposals: unknown[] };
       expect(json.proposals).toEqual([]);
     });
   });

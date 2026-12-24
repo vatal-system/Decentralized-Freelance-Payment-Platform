@@ -9,7 +9,50 @@ import {
 } from "../lib/reconciliation";
 import { checkRetentionWindowAlert } from "../lib/alerts";
 
-function makeJob(overrides: Record<string, any> = {}): any {
+type TestMilestone = {
+  id: string;
+  index: number;
+  amount: string;
+  status: string;
+  releasedAmount: string;
+  releasedAt: Date | null;
+  [key: string]: unknown;
+};
+
+type TestDispute = {
+  id: string;
+  onChainId?: bigint;
+  jobId?: string;
+  status?: string;
+  [key: string]: unknown;
+};
+
+type TestJob = {
+  id: string;
+  escrowId: bigint;
+  asset: string;
+  status: string;
+  totalAmount: string;
+  client: { stellarAddress: string };
+  freelancer: { stellarAddress: string };
+  milestones: TestMilestone[];
+  disputes: TestDispute[];
+  [key: string]: unknown;
+};
+
+type TestAudit = {
+  field?: string;
+  entity?: string;
+  repaired?: boolean;
+  sourceLedger?: number;
+  sourceTxHash?: string;
+  reason?: string;
+  [key: string]: unknown;
+};
+
+type TestRun = { id: string; [key: string]: unknown };
+
+function makeJob(overrides: Partial<TestJob> = {}): TestJob {
   return {
     id: "job_1",
     escrowId: 7n,
@@ -41,74 +84,98 @@ function makeJob(overrides: Record<string, any> = {}): any {
   };
 }
 
-function makeStore(jobs: any[]) {
-  const audits: any[] = [];
-  const runs: any[] = [];
-  const store: any = {
+function makeStore(jobs: TestJob[]) {
+  const audits: TestAudit[] = [];
+  const runs: TestRun[] = [];
+  const store = {
     job: {
       findMany: vi.fn(async () => jobs),
-      update: vi.fn(async ({ where, data }: any) => {
+      update: vi.fn(async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
         const job = jobs.find((j) => j.id === where.id);
         if (job) Object.assign(job, data);
         return job;
       }),
-      updateMany: vi.fn(async ({ where, data }: any) => {
-        const job = jobs.find((j) => j.id === where.id);
-        if (job) Object.assign(job, data);
-        return { count: job ? 1 : 0 };
-      }),
+      updateMany: vi.fn(
+        async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+          const job = jobs.find((j) => j.id === where.id);
+          if (job) Object.assign(job, data);
+          return { count: job ? 1 : 0 };
+        },
+      ),
     },
     milestone: {
-      update: vi.fn(async ({ where, data }: any) => {
-        const milestone = jobs.flatMap((j) => j.milestones).find((m) => m.id === where.id);
-        if (milestone) Object.assign(milestone, data);
-        return milestone;
-      }),
+      update: vi.fn(
+        async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+          const milestone = jobs.flatMap((j) => j.milestones).find((m) => m.id === where.id);
+          if (milestone) Object.assign(milestone, data);
+          return milestone;
+        },
+      ),
     },
     dispute: {
-      upsert: vi.fn(async ({ where, create, update }: any) => {
-        const job = jobs.find((j) => j.id === where.jobId);
-        if (!job) throw new Error("no job");
-        const existing = job.disputes[0];
-        if (existing) {
-          Object.assign(existing, update);
-          return existing;
-        }
-        const created = { id: "d1", ...create };
-        job.disputes.push(created);
-        return created;
-      }),
-      update: vi.fn(async ({ where, data }: any) => {
-        const dispute = jobs.flatMap((j) => j.disputes).find((d) => d.id === where.id);
-        if (dispute) Object.assign(dispute, data);
-        return dispute;
-      }),
-      updateMany: vi.fn(async ({ data }: any) => ({ count: 1, data })),
+      upsert: vi.fn(
+        async ({
+          where,
+          create,
+          update,
+        }: {
+          where: { jobId: string };
+          create: Record<string, unknown>;
+          update: Record<string, unknown>;
+        }) => {
+          const job = jobs.find((j) => j.id === where.jobId);
+          if (!job) throw new Error("no job");
+          const existing = job.disputes[0];
+          if (existing) {
+            Object.assign(existing, update);
+            return existing;
+          }
+          const created = { id: "d1", ...create } as unknown as TestDispute;
+          job.disputes.push(created);
+          return created;
+        },
+      ),
+      update: vi.fn(
+        async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+          const dispute = jobs.flatMap((j) => j.disputes).find((d) => d.id === where.id);
+          if (dispute) Object.assign(dispute, data);
+          return dispute;
+        },
+      ),
+      updateMany: vi.fn(async ({ data }: { data: Record<string, unknown> }) => ({
+        count: 1,
+        data,
+      })),
     },
     reconciliationAudit: {
-      create: vi.fn(async ({ data }: any) => {
+      create: vi.fn(async ({ data }: { data: TestAudit }) => {
         audits.push(data);
         return data;
       }),
     },
     reconciliationRun: {
-      create: vi.fn(async ({ data }: any) => {
-        const row = { id: `run_${runs.length + 1}`, ...data };
+      create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
+        const row: TestRun = { id: `run_${runs.length + 1}`, ...data };
         runs.push(row);
         return row;
       }),
-      update: vi.fn(async ({ where, data }: any) => {
-        const row = runs.find((r) => r.id === where.id);
-        if (row) Object.assign(row, data);
-        return row;
-      }),
+      update: vi.fn(
+        async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+          const row = runs.find((r) => r.id === where.id);
+          if (row) Object.assign(row, data);
+          return row;
+        },
+      ),
       findFirst: vi.fn(async () => runs[runs.length - 1] ?? null),
     },
   };
   return { store: store as unknown as ReconciliationStore, audits, runs, raw: store };
 }
 
-function reader(escrow: any, dispute: any = null): OnChainStateReader {
+type EscrowSnapshot = Awaited<ReturnType<OnChainStateReader["getEscrow"]>>;
+type DisputeSnapshot = Awaited<ReturnType<OnChainStateReader["getDisputeForEscrow"]>>;
+
+function reader(escrow: EscrowSnapshot, dispute: DisputeSnapshot = null): OnChainStateReader {
   return {
     getLatestLedger: async () => 500,
     getEscrow: async () => escrow,
@@ -308,16 +375,21 @@ describe("reconciliation job (#503)", () => {
   });
 
   it("emits a critical retention-window alert webhook", async () => {
-    const fetchFn = vi.fn(async () => ({ ok: true }) as Response);
+    const fetchFn = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => ({ ok: true }) as Response);
     const result = await checkRetentionWindowAlert(
       { cursorLedger: 100, earliestAvailableLedger: 500, latestLedger: 620, gapLedgers: 400 },
       { webhookUrl: "https://hooks.example/alert", fetchFn },
     );
     expect(result.alerted).toBe(true);
     expect(result.webhookSent).toBe(true);
-    const body = JSON.parse((fetchFn.mock.calls[0] as any)[1].body);
+    const init = fetchFn.mock.calls[0]?.[1] as { body?: string } | undefined;
+    const body = JSON.parse(init?.body ?? "{}") as {
+      type?: string;
+      severity?: string;
+      details?: { gapLedgers?: number };
+    };
     expect(body.type).toBe("INDEXER_RETENTION_GAP");
     expect(body.severity).toBe("critical");
-    expect(body.details.gapLedgers).toBe(400);
+    expect(body.details?.gapLedgers).toBe(400);
   });
 });

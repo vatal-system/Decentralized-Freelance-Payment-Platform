@@ -35,7 +35,7 @@ import {
   type MilestoneReleaseStores,
   type RatedStores,
 } from "../indexer";
-import { MockSorobanRpcServer } from "../test/mockRpc";
+import { MockSorobanRpcServer, type MockContractEvent } from "../test/mockRpc";
 
 /** Build an ScMap the way `#[contractevent]` data is encoded. */
 function mapVal(entries: Record<string, xdr.ScVal>): xdr.ScVal {
@@ -405,14 +405,19 @@ describe("processContractEvents", () => {
       { ...makeTopicEvent("raised", 7n, { dispute_id: nativeToScVal(0n, { type: "u64" }) }, 12), contractId: dispute, type: "contract" },
     ];
     const mockRpc = new MockSorobanRpcServer("https://mock-rpc.local", 12);
-    mockRpc.enqueueEvents(events as any);
+    mockRpc.enqueueEvents(events as unknown as MockContractEvent[]);
     const source = {
       getEvents: vi.fn((req) => mockRpc.getEvents(req)),
     };
     const cursor = { get: async () => 9, set: vi.fn(async () => undefined) };
     const dispatch = vi.fn(async (_event: ContractEventLike) => undefined);
 
-    const next = await processContractEvents(source as any, cursor, [escrow, dispute, reputation], dispatch);
+    const next = await processContractEvents(
+      source as unknown as Parameters<typeof processContractEvents>[0],
+      cursor,
+      [escrow, dispute, reputation],
+      dispatch,
+    );
 
     // One HTTP request for all three contracts, one filter holding all ids.
     expect(source.getEvents).toHaveBeenCalledTimes(1);
@@ -797,7 +802,7 @@ describe("unlinked escrow events (issue #38)", () => {
   });
 
   it("updates job status to CREATED and ACTIVE when escrow is linked", async () => {
-    const updatedJobs: Array<{ where: any; data: any }> = [];
+    const updatedJobs: Array<{ where: Record<string, unknown>; data: Record<string, unknown> }> = [];
     const store = {
       job: {
         updateMany: vi.fn(async ({ where, data }) => {
@@ -839,18 +844,26 @@ describe("unlinked escrow events (issue #38)", () => {
       job: {
         findUnique: vi.fn(async () => null),
         update: vi.fn(async () => ({})),
-        updateMany: vi.fn(async ({ where, data }: any) => {
-          if (isLinked && where.escrowId === 42n) {
-            jobStatus = data.status;
-            return { count: 1 };
-          }
-          return { count: 0 };
-        }),
-      } as any,
-      milestone: { update: vi.fn(), updateMany: vi.fn() } as any,
-      dispute: { updateMany: vi.fn(), upsert: vi.fn() } as any,
-      user: { upsert: vi.fn() } as any,
-      rating: { upsert: vi.fn() } as any,
+        updateMany: vi.fn(
+          async ({ where, data }: { where: { escrowId?: bigint }; data: { status: string } }) => {
+            if (isLinked && where.escrowId === 42n) {
+              jobStatus = data.status;
+              return { count: 1 };
+            }
+            return { count: 0 };
+          },
+        ),
+      } as unknown as IndexerStore["job"],
+      milestone: {
+        update: vi.fn(),
+        updateMany: vi.fn(),
+      } as unknown as IndexerStore["milestone"],
+      dispute: {
+        updateMany: vi.fn(),
+        upsert: vi.fn(),
+      } as unknown as IndexerStore["dispute"],
+      user: { upsert: vi.fn() } as unknown as IndexerStore["user"],
+      rating: { upsert: vi.fn() } as unknown as IndexerStore["rating"],
     };
 
     const deadLetters: Array<{ event: ContractEventLike; error: unknown }> = [];
@@ -2144,7 +2157,7 @@ describe("milestone_reclaimed events (escrow.reclaim_milestone, issue #402)", ()
 describe("cancelled events (escrow.cancel, issue #402)", () => {
   const ESCROW = 7n;
 
-  function cancelled(escrowId = ESCROW): Record<string, unknown> {
+  function _cancelled(escrowId = ESCROW): Record<string, unknown> {
     return eventFields(
       makeEvent(
         "cancelled",

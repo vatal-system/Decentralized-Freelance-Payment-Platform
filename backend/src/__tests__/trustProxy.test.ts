@@ -91,7 +91,9 @@ describe("trust proxy and rate limiting", () => {
 
     const s = multiApp.listen(0, "127.0.0.1");
     await new Promise<void>((resolve) => s.on("listening", resolve));
-    const port = (s.address() as any).port;
+    const address = s.address();
+    if (address === null || typeof address === "string") throw new Error("no port assigned");
+    const port = address.port;
     try {
       const res = await fetch(`http://127.0.0.1:${port}/multi-hop`, {
         headers: { "X-Forwarded-For": "198.51.100.99, 10.0.0.1" },

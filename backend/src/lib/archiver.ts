@@ -175,31 +175,38 @@ function asIso(value: unknown): string | null {
  * Build the audit snapshot. Free-text PII is redacted; financial, status,
  * rating-score and provenance fields are retained.
  */
+type ArchiveRow = Record<string, unknown>;
+
+function asRows(value: unknown): ArchiveRow[] {
+  return Array.isArray(value) ? (value as ArchiveRow[]) : [];
+}
+
 export function buildArchiveSnapshot(
-  job: Record<string, any>,
-  chainEvents: Array<Record<string, any>>,
+  job: object,
+  chainEvents: readonly object[],
   now: Date,
 ): Record<string, unknown> {
+  const record = job as ArchiveRow;
   return {
     schemaVersion: ARCHIVE_SNAPSHOT_VERSION,
     piiMinimized: true,
     job: {
-      id: job.id,
-      escrowId: asString(job.escrowId),
-      clientId: job.clientId,
-      freelancerId: job.freelancerId ?? null,
-      title: job.title,
-      description: job.description,
-      asset: job.asset,
-      totalAmount: asString(job.totalAmount),
-      status: job.status,
-      isVerified: job.isVerified,
-      tags: job.tags ?? [],
-      createdAt: asIso(job.createdAt),
-      updatedAt: asIso(job.updatedAt),
-      expiresAt: asIso(job.expiresAt),
+      id: record.id,
+      escrowId: asString(record.escrowId),
+      clientId: record.clientId,
+      freelancerId: record.freelancerId ?? null,
+      title: record.title,
+      description: record.description,
+      asset: record.asset,
+      totalAmount: asString(record.totalAmount),
+      status: record.status,
+      isVerified: record.isVerified,
+      tags: record.tags ?? [],
+      createdAt: asIso(record.createdAt),
+      updatedAt: asIso(record.updatedAt),
+      expiresAt: asIso(record.expiresAt),
     },
-    milestones: (job.milestones ?? []).map((milestone: Record<string, any>) => ({
+    milestones: asRows(record.milestones).map((milestone) => ({
       id: milestone.id,
       jobId: milestone.jobId,
       index: milestone.index,
@@ -212,7 +219,7 @@ export function buildArchiveSnapshot(
       preResolutionReleasedAmount: asString(milestone.preResolutionReleasedAmount),
       releaseEventIds: milestone.releaseEventIds ?? [],
       // Attachment URLs may contain signed/private links, so only metadata is kept.
-      deliverables: (milestone.deliverables ?? []).map((deliverable: Record<string, any>) => ({
+      deliverables: asRows(milestone.deliverables).map((deliverable) => ({
         id: deliverable.id,
         milestoneId: deliverable.milestoneId,
         fileName: deliverable.fileName,
@@ -224,7 +231,7 @@ export function buildArchiveSnapshot(
       })),
     })),
     // Message bodies are free text and may contain PII; keep metadata only.
-    messages: (job.messages ?? []).map((message: Record<string, any>) => ({
+    messages: asRows(record.messages).map((message) => ({
       id: message.id,
       jobId: message.jobId,
       senderId: message.senderId,
@@ -232,7 +239,7 @@ export function buildArchiveSnapshot(
       readAt: asIso(message.readAt),
       body: message.body ? REDACTED : null,
     })),
-    proposals: (job.proposals ?? []).map((proposal: Record<string, any>) => ({
+    proposals: asRows(record.proposals).map((proposal) => ({
       id: proposal.id,
       jobId: proposal.jobId,
       freelancerId: proposal.freelancerId,
@@ -242,7 +249,7 @@ export function buildArchiveSnapshot(
       createdAt: asIso(proposal.createdAt),
       updatedAt: asIso(proposal.updatedAt),
     })),
-    disputes: (job.disputes ?? []).map((dispute: Record<string, any>) => ({
+    disputes: asRows(record.disputes).map((dispute) => ({
       id: dispute.id,
       jobId: dispute.jobId,
       onChainId: asString(dispute.onChainId),
@@ -253,7 +260,7 @@ export function buildArchiveSnapshot(
       resolvedAt: asIso(dispute.resolvedAt),
       createdAt: asIso(dispute.createdAt),
     })),
-    ratings: (job.ratings ?? []).map((rating: Record<string, any>) => ({
+    ratings: asRows(record.ratings).map((rating) => ({
       id: rating.id,
       jobId: rating.jobId,
       raterId: rating.raterId,
@@ -262,21 +269,24 @@ export function buildArchiveSnapshot(
       comment: rating.comment ? REDACTED : null,
       createdAt: asIso(rating.createdAt),
     })),
-    savedBy: (job.savedBy ?? []).map((saved: Record<string, any>) => ({
+    savedBy: asRows(record.savedBy).map((saved) => ({
       id: saved.id,
       userId: saved.userId,
       createdAt: asIso(saved.createdAt),
     })),
-    chainEvents: chainEvents.map((event: Record<string, any>) => ({
-      id: event.id,
-      escrowId: asString(event.escrowId),
-      action: event.action,
-      amount: asString(event.amount),
-      asset: event.asset ?? null,
-      txHash: event.txHash ?? null,
-      ledger: event.ledger,
-      createdAt: asIso(event.createdAt),
-    })),
+    chainEvents: chainEvents.map((event) => {
+      const row = event as ArchiveRow;
+      return ({
+      id: row.id,
+      escrowId: asString(row.escrowId),
+      action: row.action,
+      amount: asString(row.amount),
+      asset: row.asset ?? null,
+      txHash: row.txHash ?? null,
+      ledger: row.ledger,
+      createdAt: asIso(row.createdAt),
+      });
+    }),
     archivedAt: now.toISOString(),
   };
 }
@@ -345,18 +355,18 @@ export async function archiveHistoricalJobs(
       include: ARCHIVE_JOB_INCLUDE,
     });
 
-    const newJobs = eligibleJobs.filter((job: any) => !seen.has(job.id));
+    const newJobs = eligibleJobs.filter((job) => !seen.has(job.id));
     result.eligibleCount += newJobs.length;
     if (dryRun) break;
     if (newJobs.length === 0) break;
 
-    for (const job of newJobs as Array<Record<string, any>>) {
+    for (const job of newJobs) {
       seen.add(job.id);
       try {
         const chainEvents = job.escrowId
           ? await prisma.chainEvent.findMany({ where: { escrowId: job.escrowId } })
           : [];
-        const snapshot = buildArchiveSnapshot(job, chainEvents as Array<Record<string, any>>, now);
+        const snapshot = buildArchiveSnapshot(job, chainEvents, now);
 
         const archived = await withTransactionRetry(async () =>
           prisma.$transaction(async (tx: Prisma.TransactionClient) => {
@@ -448,7 +458,25 @@ export interface ArchivedJobSummary {
   archivedAt: string | null;
 }
 
-export function toArchivedJobSummary(row: Record<string, any>): ArchivedJobSummary {
+interface ArchivedJobRow {
+  id: string;
+  originalId: string;
+  escrowId?: unknown;
+  clientId: string;
+  freelancerId?: string | null;
+  title: string;
+  description: string;
+  asset: string;
+  totalAmount?: unknown;
+  status: string;
+  isVerified: boolean;
+  tags?: string[] | null;
+  jobCreatedAt?: unknown;
+  jobUpdatedAt?: unknown;
+  archivedAt?: unknown;
+}
+
+export function toArchivedJobSummary(row: ArchivedJobRow): ArchivedJobSummary {
   return {
     id: row.id,
     originalId: row.originalId,
@@ -498,7 +526,7 @@ export async function listArchivedJobs(
     prisma.archivedJob.count({ where }),
   ]);
   return {
-    data: (rows as Array<Record<string, any>>).map(toArchivedJobSummary),
+    data: rows.map(toArchivedJobSummary),
     total,
     limit,
     offset,
@@ -512,10 +540,9 @@ export async function getArchivedJob(
   const prisma = client ?? new PrismaClient();
   const row = await prisma.archivedJob.findUnique({ where: { originalId } });
   if (!row) return null;
-  const record = row as Record<string, any>;
   return {
-    ...toArchivedJobSummary(record),
-    archiveData: record.archiveData ?? null,
+    ...toArchivedJobSummary(row),
+    archiveData: row.archiveData ?? null,
   };
 }
 

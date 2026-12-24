@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { Address, nativeToScVal, xdr } from "@stellar/stellar-sdk";
+import type { DisputeStatus } from "@prisma/client";
 import type { ContractEventLike } from "../lib/events";
 import { dispatchEvent, handleApproved, type IndexerStore } from "../indexer";
 import {
@@ -31,48 +32,90 @@ function approvedEvent(id: string, disputeId: bigint, arbitrator: string): Contr
   };
 }
 
-function makeStore(dispute: any) {
-  const state = { dispute, config: null as any, approvals: [] as any[], configEvents: [] as any[] };
-  const store: any = {
+type TestDispute = Record<string, unknown> & { status: DisputeStatus };
+
+type TestConfig = {
+  id?: string;
+  threshold?: number;
+  panelVersion?: number;
+  arbitrators?: string[];
+  [key: string]: unknown;
+};
+
+function makeStore(dispute: TestDispute) {
+  const state: {
+    dispute: TestDispute;
+    config: TestConfig | null;
+    approvals: Array<Record<string, unknown>>;
+    configEvents: Array<Record<string, unknown>>;
+  } = {
+    dispute,
+    config: null,
+    approvals: [],
+    configEvents: [],
+  };
+  const store = {
     job: {
       findUnique: vi.fn(),
     },
     dispute: {
       findFirst: vi.fn(async () => state.dispute),
-      update: vi.fn(async ({ data }: any) => {
+      update: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
         Object.assign(state.dispute, data);
         return state.dispute;
       }),
-      updateMany: vi.fn(async ({ data }: any) => {
-        if (data && state.dispute && data.status && Array.isArray(data.status.in)) {
-          if (data.status.in.includes(state.dispute.status)) Object.assign(state.dispute, data);
+      updateMany: vi.fn(
+        async ({
+          data,
+        }: {
+          data: Record<string, unknown> & {
+            status?: string | { in?: string[] };
+          };
+        }) => {
+          const statusFilter =
+            typeof data.status === "object" && data.status !== null
+              ? data.status.in
+              : undefined;
+          if (Array.isArray(statusFilter)) {
+            if (statusFilter.includes(state.dispute.status)) {
+              Object.assign(state.dispute, data);
+            }
+            return { count: 1 };
+          }
+          Object.assign(state.dispute, data);
           return { count: 1 };
-        }
-        Object.assign(state.dispute, data);
-        return { count: 1 };
-      }),
+        },
+      ),
     },
     disputeConfigState: {
       findUnique: vi.fn(async () => state.config),
-      upsert: vi.fn(async ({ create, update }: any) => {
-        state.config = { ...(state.config ?? create), ...update };
-        return state.config;
-      }),
+      upsert: vi.fn(
+        async ({
+          create,
+          update,
+        }: {
+          create: Record<string, unknown>;
+          update: Record<string, unknown>;
+        }) => {
+          state.config = { ...(state.config ?? create), ...update };
+          return state.config;
+        },
+      ),
     },
     disputeApproval: {
-      upsert: vi.fn(async ({ create }: any) => {
+      upsert: vi.fn(async ({ create }: { create: Record<string, unknown> }) => {
         state.approvals.push(create);
         return create;
       }),
     },
     configEvent: {
-      upsert: vi.fn(async ({ create }: any) => {
+      upsert: vi.fn(async ({ create }: { create: Record<string, unknown> }) => {
         state.configEvents.push(create);
         return create;
       }),
     },
   };
-  return { store: store as IndexerStore, state };
+  return { store: store as unknown as IndexerStore, state };
 }
 
 describe("dispute approval progress (#501)", () => {
@@ -166,7 +209,7 @@ describe("dispute approval progress (#501)", () => {
       },
       store,
     );
-    expect(state.config.threshold).toBe(3);
+    expect(state.config?.threshold).toBe(3);
     expect(state.dispute.approvalCount).toBe(1);
     expect(state.dispute.approvalThreshold).toBe(3);
 
@@ -182,7 +225,7 @@ describe("dispute approval progress (#501)", () => {
       },
       store,
     );
-    expect(state.config.panelVersion).toBe(1);
+    expect(state.config?.panelVersion).toBe(1);
     expect(state.dispute.panelVersion).toBe(1);
     expect(state.dispute.approvalCount).toBe(0);
     expect(state.dispute.approvedBy).toEqual([]);
@@ -213,7 +256,7 @@ describe("dispute approval progress (#501)", () => {
       },
       store,
     );
-    expect(state.config.arbitrators).toContain(ARB2);
+    expect(state.config?.arbitrators).toContain(ARB2);
     expect(state.dispute.approvalCount).toBe(1);
     expect(state.dispute.panelVersion).toBe(0);
   });

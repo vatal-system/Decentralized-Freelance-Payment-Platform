@@ -215,7 +215,9 @@ function stripSecret<T extends { secret?: string }>(subscription: T): Omit<T, "s
   return rest;
 }
 
-async function getAuthenticatedUserId(res: { locals: Record<string, any> }): Promise<string> {
+async function getAuthenticatedUserId(res: {
+  locals: { userId?: string; user?: { id?: string }; stellarAddress?: string };
+}): Promise<string> {
   const userId: string | undefined = res.locals.userId ?? res.locals.user?.id;
   if (userId) return userId;
 

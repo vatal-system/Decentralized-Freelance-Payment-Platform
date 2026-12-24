@@ -107,13 +107,18 @@ async function tokenFor(address: string): Promise<string> {
     .sign(new TextEncoder().encode(process.env.JWT_SECRET));
 }
 
+type CancelBody = { status?: string; error: { message?: string } };
+
 async function cancel(jobId: string, address: string = CLIENT) {
   const res = await fetch(`${baseUrl}/api/jobs/${jobId}/cancel`, {
     method: "POST",
     headers: { Authorization: `Bearer ${await tokenFor(address)}` },
   });
   const text = await res.text();
-  return { status: res.status, body: text ? (JSON.parse(text) as any) : null };
+  return {
+    status: res.status,
+    body: (text ? JSON.parse(text) : {}) as CancelBody,
+  };
 }
 
 /** A job the given client owns, defaulting to a cancellable unfunded CREATED row. */

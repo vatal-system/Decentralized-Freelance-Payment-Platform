@@ -67,23 +67,6 @@ export function clearIdempotencyCache(): void {
   inFlight.clear();
 }
 
-function pruneExpired(now: number): void {
-  for (const [key, record] of idempotencyCache) {
-    if (record.expiresAt <= now) {
-      idempotencyCache.delete(key);
-    }
-  }
-}
-
-function enforceBounds(maxEntries: number, now: number): void {
-  pruneExpired(now);
-  while (idempotencyCache.size > maxEntries) {
-    const oldestKey = idempotencyCache.keys().next().value;
-    if (oldestKey === undefined) break;
-    idempotencyCache.delete(oldestKey);
-  }
-}
-
 function canonicalPath(req: Request): string {
   const raw = (req.originalUrl || req.url || req.path || "/").split("?")[0];
   // Normalize duplicate slashes and trailing slash (except root)

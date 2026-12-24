@@ -208,12 +208,12 @@ jobs:
       - name: Apply migrations
         run: npx prisma migrate deploy
 
-      # `--exit-code
-
-      - name: Test migrations rollback and reapplication
-        run: bash ../scripts/test_migrations.sh` makes `migrate diff` exit non-zero when the migration
+      # `--exit-code` makes `migrate diff` exit non-zero when the migration
       # history and `schema.prisma` disagree, so editing the schema without a
       # matching migration fails instead of reaching production as drift.
+      - name: Test migrations rollback and reapplication
+        run: bash ../scripts/test_migrations.sh
+
       - name: Migrations reproduce the schema (drift check)
         run: >-
           npx prisma migrate diff

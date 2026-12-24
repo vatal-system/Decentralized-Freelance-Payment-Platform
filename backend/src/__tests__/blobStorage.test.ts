@@ -1,4 +1,8 @@
-import express from "express";
+import express, {
+  type NextFunction,
+  type Request as ExpressRequest,
+  type Response as ExpressResponse,
+} from "express";
 import fs from "node:fs";
 import type { Server } from "node:http";
 import os from "node:os";
@@ -12,6 +16,16 @@ import {
 } from "../lib/blobStorage";
 import { migrateBase64Blobs } from "../lib/blobMigration";
 
+type BlobRow = {
+  id: string;
+  createdAt?: Date;
+  author?: { stellarAddress: string; displayName: string | null };
+  uploadedBy?: { stellarAddress: string };
+  fileSize?: number;
+  fileUrl?: string | null;
+  [key: string]: unknown;
+};
+
 const h = vi.hoisted(() => {
   const client = "GCLIENT111111111111111111111111111111111111111111111111111";
   const freelancer = "GFREELANCER22222222222222222222222222222222222222222222222";
@@ -21,8 +35,8 @@ const h = vi.hoisted(() => {
     freelancer,
     outsider,
     callerAddress: client,
-    evidenceRows: [] as any[],
-    deliverableRows: [] as any[],
+    evidenceRows: [] as BlobRow[],
+    deliverableRows: [] as BlobRow[],
     seq: 0,
   };
 });
@@ -32,12 +46,12 @@ const FREELANCER = h.freelancer;
 const OUTSIDER = h.outsider;
 
 vi.mock("../middleware/auth", () => ({
-  requireAuth: (req: any, res: any, next: any) => {
-    req.user = { stellarAddress: h.callerAddress };
+  requireAuth: (req: ExpressRequest, res: ExpressResponse, next: NextFunction) => {
+    (req as ExpressRequest & { user?: unknown }).user = { stellarAddress: h.callerAddress };
     res.locals.stellarAddress = h.callerAddress;
     next();
   },
-  optionalAuth: (_req: any, _res: any, next: any) => next(),
+  optionalAuth: (_req: ExpressRequest, _res: ExpressResponse, next: NextFunction) => next(),
 }));
 
 vi.mock("../lib/arbitratorPanel", () => ({
@@ -82,7 +96,7 @@ vi.mock("../db", () => {
             fileSize: h.evidenceRows.reduce((s, r) => s + (r.fileSize ?? 0), 0),
           },
         })),
-        create: vi.fn(async ({ data }: { data: any }) => {
+        create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
           const row = {
             id: `ev-${++h.seq}`,
             createdAt: new Date(),
@@ -98,7 +112,7 @@ vi.mock("../db", () => {
         ),
       },
       deliverable: {
-        create: vi.fn(async ({ data }: { data: any }) => {
+        create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
           const row = {
             id: `del-${++h.seq}`,
             createdAt: new Date(),
@@ -118,7 +132,14 @@ vi.mock("../db", () => {
           return {};
         }),
       },
-      $transaction: vi.fn(async (fn: (tx: any) => Promise<any>) => {
+      $transaction: vi.fn(
+        async (
+          fn: (tx: {
+            $executeRaw: () => Promise<number>;
+            disputeEvidence: Record<string, unknown>;
+            deliverable: Record<string, unknown>;
+          }) => Promise<unknown>,
+        ) => {
         const tx = {
           $executeRaw: vi.fn(async () => 0),
           disputeEvidence: {
@@ -128,7 +149,7 @@ vi.mock("../db", () => {
                 fileSize: h.evidenceRows.reduce((s, r) => s + (r.fileSize ?? 0), 0),
               },
             }),
-            create: async ({ data }: { data: any }) => {
+            create: async ({ data }: { data: Record<string, unknown> }) => {
               const row = {
                 id: `ev-${++h.seq}`,
                 createdAt: new Date(),
@@ -144,7 +165,7 @@ vi.mock("../db", () => {
               h.deliverableRows.length > 0
                 ? h.deliverableRows[h.deliverableRows.length - 1]
                 : null,
-            create: async ({ data }: { data: any }) => {
+            create: async ({ data }: { data: Record<string, unknown> }) => {
               const row = {
                 id: `del-${++h.seq}`,
                 createdAt: new Date(),
@@ -248,7 +269,9 @@ describe("Out-of-line evidence and deliverable storage (#535)", () => {
       }),
     });
     expect(postRes.status).toBe(201);
-    const postBody = (await postRes.json()) as any;
+    const postBody = (await postRes.json()) as {
+      evidence: { fileUrl: string | null; hasInlineContent: boolean; contentUrl: string };
+    };
     expect(postBody.evidence.fileUrl).toBeNull();
     expect(postBody.evidence.hasInlineContent).toBe(true);
     expect(postBody.evidence.contentUrl).toContain("/content");
@@ -285,14 +308,19 @@ describe("Out-of-line evidence and deliverable storage (#535)", () => {
       }),
     });
     expect(postRes.status).toBe(201);
-    const created = (await postRes.json()) as any;
+    const created = (await postRes.json()) as {
+      id: string;
+      contentUrl: string;
+      fileUrl: string | null;
+      hasInlineContent: boolean;
+    };
     expect(created.fileUrl).toBeNull();
     expect(created.hasInlineContent).toBe(true);
     expect(h.deliverableRows[0].fileUrl).toMatch(/^blob:\/\/deliverables\/ms-1\//);
     expect(memoryStorage.size()).toBe(1);
 
     const listRes = await fetch(`${baseUrl}/api/jobs/job-1/milestones/0/deliverables`);
-    const listBody = (await listRes.json()) as any[];
+    const listBody = (await listRes.json()) as Array<{ fileUrl: string | null; contentUrl: string }>;
     expect(listBody[0].fileUrl).toBeNull();
     expect(listBody[0].contentUrl).toBe(created.contentUrl);
 
@@ -325,13 +353,13 @@ describe("Out-of-line evidence and deliverable storage (#535)", () => {
       {
         disputeEvidence: {
           findMany: async () => [legacyEvidence],
-          update: async ({ data }: any) => {
+          update: async ({ data }: { data: Record<string, unknown> }) => {
             Object.assign(legacyEvidence, data);
           },
         },
         deliverable: {
           findMany: async () => [legacyDeliverable],
-          update: async ({ data }: any) => {
+          update: async ({ data }: { data: Record<string, unknown> }) => {
             Object.assign(legacyDeliverable, data);
           },
         },

@@ -7,9 +7,40 @@ import {
   type MilestoneReleaseStores,
 } from "../indexer";
 import { buildEscrowReceipt } from "../lib/receipt";
+import type { ContractEventLike } from "../lib/events";
+
+type TestMilestone = {
+  id: string;
+  index: number;
+  amount: string;
+  status: string;
+  releasedAmount: string;
+  releasedAt: Date | null;
+  releaseEventIds: string[];
+  [key: string]: unknown;
+};
+
+type TestDispute = {
+  id: string;
+  onChainId?: bigint;
+  jobId?: string;
+  status: string;
+  [key: string]: unknown;
+};
+
+type TestJob = {
+  id: string;
+  escrowId: bigint;
+  asset: string;
+  status: string;
+  totalAmount: string;
+  milestones: TestMilestone[];
+  disputes: TestDispute[];
+  [key: string]: unknown;
+};
 
 function makeResolutionStore() {
-  const job: any = {
+  const job: TestJob = {
     id: "job_1",
     escrowId: 7n,
     asset: "USDC",
@@ -28,56 +59,73 @@ function makeResolutionStore() {
     ],
     disputes: [],
   };
-  const releases: any[] = [];
-  const store: any = {
+  const releases: Array<Record<string, unknown>> = [];
+  const store = {
     job: {
-      findUnique: vi.fn(async ({ where }: any) => (where.escrowId === 7n ? job : null)),
-      update: vi.fn(async ({ data }: any) => {
+      findUnique: vi.fn(async ({ where }: { where: { escrowId?: bigint } }) =>
+        where.escrowId === 7n ? job : null,
+      ),
+      update: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
         Object.assign(job, data);
         return job;
       }),
-      updateMany: vi.fn(async ({ where, data }: any) => {
-        if (where.escrowId === 7n) Object.assign(job, data);
-        return { count: 1 };
-      }),
+      updateMany: vi.fn(
+        async ({
+          where,
+          data,
+        }: {
+          where: { escrowId?: bigint };
+          data: Record<string, unknown>;
+        }) => {
+          if (where.escrowId === 7n) Object.assign(job, data);
+          return { count: 1 };
+        },
+      ),
     },
     milestone: {
-      update: vi.fn(async ({ where, data }: any) => {
-        const milestone = job.milestones.find((m: any) => m.id === where.id);
-        if (milestone) Object.assign(milestone, data);
-        return milestone;
-      }),
+      update: vi.fn(
+        async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+          const milestone = job.milestones.find((m) => m.id === where.id);
+          if (milestone) Object.assign(milestone, data);
+          return milestone;
+        },
+      ),
     },
     dispute: {
       findFirst: vi.fn(async () => job.disputes[0] ?? null),
-      updateMany: vi.fn(async ({ data }: any) => {
+      updateMany: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
         if (job.disputes[0]) Object.assign(job.disputes[0], data);
         return { count: job.disputes.length };
       }),
     },
     milestoneRelease: {
-      upsert: vi.fn(async ({ create }: any) => {
+      upsert: vi.fn(async ({ create }: { create: Record<string, unknown> }) => {
         if (!releases.find((r) => r.eventId === create.eventId)) releases.push(create);
         return create;
       }),
     },
   };
-  return { store: store as unknown as IndexerStore, job, releases };
+  return {
+    store: store as unknown as IndexerStore,
+    job,
+    releases,
+    updateManyMock: store.job.updateMany,
+  };
 }
 
-function releasedEvent(id: string, ledger: number, index: number, amount: bigint) {
+function releasedEvent(id: string, ledger: number, _index: number, _amount: bigint): ContractEventLike {
   return {
     id,
     ledger,
     txHash: `tx-${id}`,
     topic: [xdr.ScVal.scvSymbol("milestone_released")],
     value: xdr.ScVal.scvVoid(),
-  } as any;
+  };
 }
 
 describe("dispute resolution accounting (#502)", () => {
   it("preserves prior partial releases and stores exact resolution shares/provenance", async () => {
-    const { store, job, releases } = makeResolutionStore();
+    const { store, job, releases, updateManyMock } = makeResolutionStore();
     job.milestones[0].amount = "10";
     job.disputes.push({
       id: "d1",
@@ -92,7 +140,7 @@ describe("dispute resolution accounting (#502)", () => {
     await handleMilestoneReleased(
       { escrow_id: 7n, index: 0, amount: 40_000_000n },
       store as unknown as MilestoneReleaseStores,
-      { ...releasedEvent("evt-partial", 50, 0, 40_000_000n), value: xdr.ScVal.scvVoid() } as any,
+      { ...releasedEvent("evt-partial", 50, 0, 40_000_000n), value: xdr.ScVal.scvVoid() },
     );
     expect(job.milestones[0].releasedAmount).toBe("4");
     expect(job.milestones[0].status).toBe("PENDING");
@@ -103,17 +151,17 @@ describe("dispute resolution accounting (#502)", () => {
     await handleMilestoneReleased(
       { escrow_id: 7n, index: 0, amount: 40_000_000n },
       store as unknown as MilestoneReleaseStores,
-      { ...releasedEvent("evt-partial", 50, 0, 40_000_000n), value: xdr.ScVal.scvVoid() } as any,
+      { ...releasedEvent("evt-partial", 50, 0, 40_000_000n), value: xdr.ScVal.scvVoid() },
     );
     expect(job.milestones[0].releasedAmount).toBe("4");
 
-    const resolutionEvent = {
+    const resolutionEvent: ContractEventLike = {
       id: "evt-resolved",
       ledger: 60,
       txHash: "tx-resolved",
       topic: [xdr.ScVal.scvSymbol("resolved")],
       value: xdr.ScVal.scvVoid(),
-    } as any;
+    };
     // Remaining 6 USDC splits 2 client / 4 freelancer.
     await handleResolved(
       7n,
@@ -140,14 +188,14 @@ describe("dispute resolution accounting (#502)", () => {
     expect(String(dispute.freelancerShare)).toBe("4");
 
     // Replaying the same resolution event is a no-op (no state rewrite).
-    const updateCalls = (store.job.updateMany as any).mock.calls.length;
+    const updateCalls = updateManyMock.mock.calls.length;
     await handleResolved(
       7n,
       store,
       { client_share: 20_000_000n, freelancer_share: 40_000_000n },
       resolutionEvent,
     );
-    expect((store.job.updateMany as any).mock.calls.length).toBe(updateCalls);
+    expect(updateManyMock.mock.calls.length).toBe(updateCalls);
 
     // Receipt reports exact shares and history, not percentages.
     const receipt = buildEscrowReceipt(

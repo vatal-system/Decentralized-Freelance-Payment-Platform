@@ -37,7 +37,7 @@ function isSensitiveKey(rawKey: string): boolean {
   // Handle nested/bracketed variants such as `filter[token]`, `auth.token`,
   // `user[api_key]`, or `?token[]=...`.
   const segments = decoded
-    .replace(/[\[\]]/g, ".")
+    .replace(/[[\]]/g, ".")
     .split(/[.\s/\\]+/)
     .filter(Boolean);
   return segments.some((segment) => SENSITIVE_PARAMS.has(segment));
@@ -54,7 +54,7 @@ function redactNestedValue(value: string): string {
   if (/[?&;]/.test(result) || /(?:^|[&;])[^=&;]+=/.test(result)) {
     result = result.replace(
       /(^|[?&;])([^=&;#]+)=([^&;#]*)/g,
-      (match, prefix: string, rawKey: string, rawValue: string) => {
+      (match, prefix: string, rawKey: string) => {
         if (!isSensitiveKey(rawKey)) return match;
         return `${prefix}${rawKey}=${REDACTED}`;
       },
@@ -63,7 +63,7 @@ function redactNestedValue(value: string): string {
 
   // JSON-like style: "key":"value" or 'key':'value' or key: value
   result = result.replace(
-    /(["']?)([A-Za-z0-9_.\-\[\]]+)\1(\s*:\s*)(["'])((?:\\.|(?!\4).)*)\4/g,
+    /(["']?)([A-Za-z0-9_.\-[\]]+)\1(\s*:\s*)(["'])((?:\\.|(?!\4).)*)\4/g,
     (match, quote: string, rawKey: string, sep: string, valueQuote: string) => {
       if (!isSensitiveKey(rawKey)) return match;
       return `${quote}${rawKey}${quote}${sep}${valueQuote}${REDACTED}${valueQuote}`;

@@ -305,7 +305,7 @@ describe("Webhook delivery and signature (issue #313)", () => {
 
     it("never persists plaintext subscription secrets in delivery rows", async () => {
       const secretValue = "super-secret-do-not-store";
-      const createdDeliveries: any[] = [];
+      const createdDeliveries: Record<string, unknown>[] = [];
 
       const mockFetch = vi.fn().mockResolvedValue({ ok: false, status: 500, statusText: "Error" });
 
@@ -396,7 +396,7 @@ describe("Webhook delivery and signature (issue #313)", () => {
   describe("Automated webhook retry worker and dead-letter queue (issue #379)", () => {
     it("records failed webhook deliveries into store with status PENDING_RETRY", async () => {
       const mockFetch = vi.fn().mockResolvedValue({ ok: false, status: 502, statusText: "Bad Gateway" });
-      const createdDeliveries: any[] = [];
+      const createdDeliveries: Record<string, unknown>[] = [];
 
       const mockStore: WebhookStore = {
         webhookSubscription: {
@@ -442,7 +442,7 @@ describe("Webhook delivery and signature (issue #313)", () => {
 
     it("retries pending deliveries and updates status to SUCCESS when delivery succeeds", async () => {
       const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
-      const updatedDeliveries: any[] = [];
+      const updatedDeliveries: Record<string, unknown>[] = [];
 
       const mockStore: WebhookStore = {
         webhookDelivery: {
@@ -486,7 +486,7 @@ describe("Webhook delivery and signature (issue #313)", () => {
 
     it("transitions exhausted deliveries to DEAD_LETTER after exceeding maxAttempts", async () => {
       const mockFetch = vi.fn().mockResolvedValue({ ok: false, status: 504, statusText: "Gateway Timeout" });
-      const updatedDeliveries: any[] = [];
+      const updatedDeliveries: Record<string, unknown>[] = [];
 
       const mockStore: WebhookStore = {
         webhookDelivery: {

@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import type { Transporter } from "nodemailer";
 import {
   EmailProvider,
   EmailMessage,
@@ -428,7 +429,7 @@ describe("Email Notifications System (Issue #67)", () => {
       const sendMailMock = vi.fn().mockResolvedValue({ messageId: "msg-123" });
       const fakeTransporter = {
         sendMail: sendMailMock,
-      } as any;
+      } as unknown as Transporter;
 
       const smtpProvider = new SmtpEmailProvider(
         {
@@ -463,7 +464,7 @@ describe("Email Notifications System (Issue #67)", () => {
       const sendMailMock = vi.fn().mockRejectedValue(new Error("SMTP connection failed"));
       const fakeTransporter = {
         sendMail: sendMailMock,
-      } as any;
+      } as unknown as Transporter;
 
       const smtpProvider = new SmtpEmailProvider(
         {
@@ -489,7 +490,7 @@ describe("Email Notifications System (Issue #67)", () => {
         SMTP_USER: "apikey",
         SMTP_PASS: "SG.12345",
         SMTP_FROM: "no-reply@platform.io",
-      } as any);
+      } as unknown as Parameters<typeof createEmailProvider>[0]);
 
       expect(provider).toBeInstanceOf(SmtpEmailProvider);
       expect((provider as SmtpEmailProvider).defaultFrom).toBe("no-reply@platform.io");
@@ -499,7 +500,7 @@ describe("Email Notifications System (Issue #67)", () => {
       const provider = createEmailProvider({
         SMTP_HOST: "",
         SMTP_FROM: "",
-      } as any);
+      } as unknown as Parameters<typeof createEmailProvider>[0]);
 
       expect(provider).toBeInstanceOf(LoggingEmailProvider);
     });

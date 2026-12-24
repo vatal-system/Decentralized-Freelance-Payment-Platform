@@ -1,8 +1,9 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import type { PrismaClient } from "@prisma/client";
+import type { Mock } from "vitest";
 import { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { PrismaClient } from "@prisma/client";
 import {
   archiveHistoricalJobs,
   decryptArchiveSnapshot,
@@ -31,12 +32,12 @@ interface FakeJob {
   createdAt: Date;
   updatedAt: Date;
   archivedAt: Date | null;
-  milestones: Array<Record<string, any>>;
-  messages: Array<Record<string, any>>;
-  proposals: Array<Record<string, any>>;
-  disputes: Array<Record<string, any>>;
-  ratings: Array<Record<string, any>>;
-  savedBy: Array<Record<string, any>>;
+  milestones: Array<Record<string, unknown>>;
+  messages: Array<Record<string, unknown>>;
+  proposals: Array<Record<string, unknown>>;
+  disputes: Array<Record<string, unknown>>;
+  ratings: Array<Record<string, unknown>>;
+  savedBy: Array<Record<string, unknown>>;
 }
 
 interface FakeArchive {
@@ -138,6 +139,59 @@ function makeJob(id: string, overrides: Partial<FakeJob> = {}): FakeJob {
   };
 }
 
+type MockFn = Mock;
+
+type MockPrisma = {
+  job: {
+    findMany: MockFn;
+    updateMany: MockFn;
+    findUnique: MockFn;
+    delete: MockFn;
+    deleteMany: MockFn;
+  };
+  archivedJob: {
+    upsert: MockFn;
+    findUnique: MockFn;
+    findMany: MockFn;
+    count: MockFn;
+    delete: MockFn;
+  };
+  chainEvent: { findMany: MockFn };
+  milestone: { deleteMany: MockFn };
+  deliverable: { deleteMany: MockFn };
+  message: { deleteMany: MockFn };
+  proposal: { deleteMany: MockFn };
+  dispute: { deleteMany: MockFn };
+  rating: { deleteMany: MockFn };
+  savedJob: { deleteMany: MockFn };
+  notification: { deleteMany: MockFn };
+  $transaction: MockFn;
+};
+
+type JobFindManyArgs = {
+  where?: {
+    status?: { in?: string[] };
+    updatedAt?: { lte?: Date };
+    archivedAt?: Date | null;
+  };
+  take?: number;
+};
+
+type JobUpdateManyArgs = {
+  where: { id?: string; archivedAt?: Date | null };
+  data: Partial<FakeJob>;
+};
+
+type JobFindUniqueArgs = {
+  where: { id?: string; escrowId?: bigint | null };
+};
+
+type ArchivedJobUpsertArgs = {
+  where: { originalId: string };
+  update: Partial<FakeArchive>;
+  create: Omit<FakeArchive, "id">;
+};
+
 function makePrisma(jobs: FakeJob[] = [], options: {
   failTransactions?: number;
   onArchive?: (job: FakeJob) => void;
@@ -145,9 +199,9 @@ function makePrisma(jobs: FakeJob[] = [], options: {
   const archives = new Map<string, FakeArchive>();
   let failureBudget = options.failTransactions ?? 0;
 
-  const prisma: any = {
+  const prisma: MockPrisma = {
     job: {
-      findMany: vi.fn(async (args: any) => {
+      findMany: vi.fn(async (args: JobFindManyArgs) => {
         const statuses: string[] = args.where?.status?.in ?? [];
         const cutoff: Date | undefined = args.where?.updatedAt?.lte;
         return jobs
@@ -160,14 +214,14 @@ function makePrisma(jobs: FakeJob[] = [], options: {
           .sort((a, b) => a.updatedAt.getTime() - b.updatedAt.getTime())
           .slice(0, args.take ?? 50);
       }),
-      updateMany: vi.fn(async (args: any) => {
+      updateMany: vi.fn(async (args: JobUpdateManyArgs) => {
         const job = jobs.find((entry) => entry.id === args.where.id);
         if (!job) return { count: 0 };
         if (args.where.archivedAt === null && job.archivedAt !== null) return { count: 0 };
         Object.assign(job, args.data);
         return { count: 1 };
       }),
-      findUnique: vi.fn(async (args: any) => {
+      findUnique: vi.fn(async (args: JobFindUniqueArgs) => {
         const job = jobs.find(
           (entry) =>
             (args.where.id && entry.id === args.where.id) ||
@@ -179,9 +233,9 @@ function makePrisma(jobs: FakeJob[] = [], options: {
       deleteMany: vi.fn(),
     },
     archivedJob: {
-      upsert: vi.fn(async (args: any) => {
+      upsert: vi.fn(async (args: ArchivedJobUpsertArgs) => {
         const existing = archives.get(args.where.originalId);
-        const row = existing
+        const row: FakeArchive = existing
           ? { ...existing, ...args.update }
           : { id: `archive_${args.create.originalId}`, ...args.create };
         archives.set(args.where.originalId, row);
@@ -191,15 +245,17 @@ function makePrisma(jobs: FakeJob[] = [], options: {
         }
         return row;
       }),
-      findUnique: vi.fn(async (args: any) => archives.get(args.where.originalId) ?? null),
-      findMany: vi.fn(async (args: any) => {
+      findUnique: vi.fn(async (args: { where: { originalId: string } }) =>
+        archives.get(args.where.originalId) ?? null,
+      ),
+      findMany: vi.fn(async (args: { skip?: number; take?: number }) => {
         const rows = [...archives.values()];
         const skip = args.skip ?? 0;
         const take = args.take ?? 50;
         return rows.slice(skip, skip + take);
       }),
       count: vi.fn(async () => archives.size),
-      delete: vi.fn(async (args: any) => {
+      delete: vi.fn(async (args: { where: { originalId: string } }) => {
         const row = archives.get(args.where.originalId);
         archives.delete(args.where.originalId);
         return row;
@@ -227,17 +283,16 @@ function makePrisma(jobs: FakeJob[] = [], options: {
     rating: { deleteMany: vi.fn() },
     savedJob: { deleteMany: vi.fn() },
     notification: { deleteMany: vi.fn() },
-    $transaction: vi.fn(async (callback: (tx: any) => unknown) => {
+    $transaction: vi.fn(async (callback: (tx: PrismaClient) => unknown) => {
       if (failureBudget > 0) {
         failureBudget -= 1;
-        const err = new Error("deadlock detected");
-        (err as any).code = "P2034";
+        const err = Object.assign(new Error("deadlock detected"), { code: "P2034" });
         throw err;
       }
-      return callback(prisma);
+      return callback(prisma as unknown as PrismaClient);
     }),
   };
-  return { prisma: prisma as any, archives, jobs };
+  return { prisma: prisma as unknown as PrismaClient & MockPrisma, archives, jobs };
 }
 
 const HEX_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -454,7 +509,10 @@ describe("encrypted archive exports (#553)", () => {
     expect(files).toEqual(["job-job_disk.json.enc"]);
     const raw = await fsp.readFile(path.join(tempDir, files[0]), "utf8");
     const key = parseArchiveEncryptionKey(HEX_KEY);
-    const decoded = decryptArchiveSnapshot(raw, key) as Record<string, any>;
+    const decoded = decryptArchiveSnapshot(raw, key) as {
+      job: { id: string };
+      messages: Array<{ body: string }>;
+    };
     expect(decoded.job.id).toBe("job_disk");
     expect(decoded.messages[0].body).toBe("[redacted]");
   });
@@ -487,11 +545,11 @@ describe("archive read / restore round-trip (#553)", () => {
       status: "COMPLETED",
       totalAmount: "500",
     });
-    expect((listed.data[0] as any).archiveData).toBeUndefined();
+    expect((listed.data[0] as unknown as { archiveData?: unknown }).archiveData).toBeUndefined();
 
     const archived = await getArchivedJob("job_1", prisma);
     expect(archived?.originalId).toBe("job_1");
-    expect((archived?.archiveData as any).schemaVersion).toBe(2);
+    expect((archived?.archiveData as { schemaVersion?: unknown }).schemaVersion).toBe(2);
     expect(await getArchivedJob("missing", prisma)).toBeNull();
   });
 
@@ -540,7 +598,7 @@ describe("archive read / restore round-trip (#553)", () => {
       const decoded = decryptArchiveSnapshot(
         raw,
         parseArchiveEncryptionKey(HEX_KEY),
-      ) as Record<string, any>;
+      ) as { job: { id: string } };
       expect(decoded.job.id).toBe("job_1");
       await expect(exportArchivedJob("missing", tempDir, HEX_KEY, prisma)).rejects.toThrow(
         /not found/i,

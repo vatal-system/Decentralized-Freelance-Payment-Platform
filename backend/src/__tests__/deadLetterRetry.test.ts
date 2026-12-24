@@ -4,7 +4,6 @@ import {
   retryDeadLetters,
   startDeadLetterRetryWorker,
   serializeDeadLetterEvent,
-  MAX_DEAD_LETTER_ATTEMPTS,
   DEAD_LETTER_BASE_BACKOFF_MS,
 } from "../indexer";
 
@@ -68,7 +67,7 @@ describe("Scheduled background dead-letter retry with exponential backoff (issue
     const fakeStore = {
       job: { upsert: vi.fn(), findUnique: vi.fn() },
       chainEvent: { upsert: vi.fn().mockResolvedValue({}) },
-    } as any;
+    } as unknown as NonNullable<Parameters<typeof retryDeadLetters>[0]>["store"];
 
     const result = await retryDeadLetters({
       now,

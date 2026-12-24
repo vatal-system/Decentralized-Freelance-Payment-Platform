@@ -39,6 +39,7 @@ import { tracingMiddleware } from "./lib/tracing";
 import { metricsMiddleware } from "./lib/metrics";
 import { metricsRouter } from "./routes/metrics";
 import { runWithContext } from "./lib/logger";
+import type { getReconciliationStatus } from "./lib/reconciliation";
 
 // Shared in-memory fallback store: limiter counters are shared by every app
 // instance in the same process (mirrors the Redis store across replicas).
@@ -98,6 +99,7 @@ export function requestLogger(): RequestHandler {
       logger.info({
         level: "info",
         event: "http_request",
+        correlationId,
         ...(traceId ? { traceId } : {}),
         method: req.method,
         path: redactSensitiveUrl(req.originalUrl),
@@ -461,12 +463,26 @@ async function checkIndexerStaleness(): Promise<boolean> {
   }
 }
 
-async function getHealthReconciliation() {
+type HealthReconciliation = Awaited<ReturnType<typeof getReconciliationStatus>>;
+
+async function getHealthReconciliation(): Promise<HealthReconciliation> {
   try {
     const { getReconciliationStatus } = await import("./lib/reconciliation");
     return await getReconciliationStatus();
   } catch {
-    return { status: "never_run" } as any;
+    return {
+      status: "never_run",
+      lastRunAt: null,
+      lastCompletedAt: null,
+      ageMs: null,
+      stale: true,
+      mismatchCount: 0,
+      repairedCount: 0,
+      failedCount: 0,
+      checkedJobs: 0,
+      lastStatus: null,
+      maxAgeMs: 0,
+    };
   }
 }
 

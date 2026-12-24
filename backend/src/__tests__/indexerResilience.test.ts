@@ -145,6 +145,28 @@ describe("indexer leader election (#504)", () => {
   });
 });
 
+type TestMilestone = {
+  id: string;
+  index: number;
+  status: string;
+  amount: string;
+  releasedAmount: string;
+  releaseEventIds: string[];
+  [key: string]: unknown;
+};
+
+type TestJob = {
+  id: string;
+  escrowId: bigint;
+  asset: string;
+  status: string;
+  milestones: TestMilestone[];
+  [key: string]: unknown;
+};
+
+type ProcessedRow = Record<string, unknown> & { id: string };
+type NotificationRow = Record<string, unknown>;
+
 function mapVal(entries: Record<string, xdr.ScVal>): xdr.ScVal {
   return xdr.ScVal.scvMap(
     Object.entries(entries).map(
@@ -155,7 +177,7 @@ function mapVal(entries: Record<string, xdr.ScVal>): xdr.ScVal {
 
 describe("duplicate replay and retention safety (#504)", () => {
   it("dispatches a replayed event id once: no duplicate release or notification", async () => {
-    const job: any = {
+    const job: TestJob = {
       id: "job_1",
       escrowId: 7n,
       asset: "USDC",
@@ -171,32 +193,34 @@ describe("duplicate replay and retention safety (#504)", () => {
         },
       ],
     };
-    const processed = new Map<string, any>();
-    const notifications: any[] = [];
-    const store: any = {
+    const processed = new Map<string, ProcessedRow>();
+    const notifications: NotificationRow[] = [];
+    const store = {
       job: {
-        findUnique: vi.fn(async ({ where }: any) => (where.escrowId === 7n ? job : null)),
-        update: vi.fn(async ({ data }: any) => Object.assign(job, data)),
+        findUnique: vi.fn(async ({ where }: { where: { escrowId?: bigint } }) =>
+          where.escrowId === 7n ? job : null,
+        ),
+        update: vi.fn(async ({ data }: { data: Record<string, unknown> }) => Object.assign(job, data)),
       },
       milestone: {
-        update: vi.fn(async ({ where, data }: any) => {
-          const milestone = job.milestones.find((m: any) => m.id === where.id);
+        update: vi.fn(async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+          const milestone = job.milestones.find((m) => m.id === where.id);
           if (milestone) Object.assign(milestone, data);
           return milestone;
         }),
       },
       indexerProcessedEvent: {
-        findUnique: vi.fn(async ({ where }: any) => processed.get(where.id) ?? null),
-        upsert: vi.fn(async ({ create }: any) => {
+        findUnique: vi.fn(async ({ where }: { where: { id: string } }) => processed.get(where.id) ?? null),
+        upsert: vi.fn(async ({ create }: { create: ProcessedRow }) => {
           processed.set(create.id, create);
           return create;
         }),
       },
       notification: {
-        findUnique: vi.fn(async ({ where }: any) =>
+        findUnique: vi.fn(async ({ where }: { where: { dedupeKey?: string } }) =>
           notifications.find((n) => n.dedupeKey === where.dedupeKey) ?? null,
         ),
-        create: vi.fn(async ({ data }: any) => {
+        create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
           notifications.push(data);
           return data;
         }),
@@ -213,9 +237,9 @@ describe("duplicate replay and retention safety (#504)", () => {
       }),
     };
 
-    await dispatchEvent(event, store as IndexerStore);
-    await dispatchEvent(event, store as IndexerStore);
-    await dispatchEvent(event, store as IndexerStore);
+    await dispatchEvent(event, store as unknown as IndexerStore);
+    await dispatchEvent(event, store as unknown as IndexerStore);
+    await dispatchEvent(event, store as unknown as IndexerStore);
 
     expect(job.milestones[0].releasedAmount).toBe("0.5");
     expect(job.milestones[0].status).toBe("PENDING");
@@ -224,7 +248,7 @@ describe("duplicate replay and retention safety (#504)", () => {
   });
 
   it("prevents double-counting when the same release event is processed concurrently", async () => {
-    const job: any = {
+    const job: TestJob = {
       id: "job_concurrent",
       escrowId: 9n,
       asset: "USDC",
@@ -240,33 +264,36 @@ describe("duplicate replay and retention safety (#504)", () => {
         },
       ],
     };
-    const processed = new Map<string, any>();
-    const notifications: any[] = [];
-    const store: any = {
+    const processed = new Map<string, ProcessedRow>();
+    const notifications: NotificationRow[] = [];
+    const store = {
       job: {
-        findUnique: vi.fn(async ({ where }: any) => (where.escrowId === 9n ? job : null)),
-        update: vi.fn(async ({ data }: any) => Object.assign(job, data)),
+        findUnique: vi.fn(async ({ where }: { where: { escrowId?: bigint } }) =>
+          where.escrowId === 9n ? job : null,
+        ),
+        update: vi.fn(async ({ data }: { data: Record<string, unknown> }) => Object.assign(job, data)),
       },
       milestone: {
-        update: vi.fn(async ({ where, data }: any) => {
-          const milestone = job.milestones.find((m: any) => m.id === where.id);
+        update: vi.fn(async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+          const milestone = job.milestones.find((m) => m.id === where.id);
           if (milestone) Object.assign(milestone, data);
           return milestone;
         }),
       },
       indexerProcessedEvent: {
-        findUnique: vi.fn(async ({ where }: any) => processed.get(where.id) ?? null),
-        upsert: vi.fn(async ({ create }: any) => {
-          if (processed.has(create.id)) return processed.get(create.id);
+        findUnique: vi.fn(async ({ where }: { where: { id: string } }) => processed.get(where.id) ?? null),
+        upsert: vi.fn(async ({ create }: { create: ProcessedRow }) => {
+          const existing = processed.get(create.id);
+          if (existing) return existing;
           processed.set(create.id, create);
           return create;
         }),
       },
       notification: {
-        findUnique: vi.fn(async ({ where }: any) =>
+        findUnique: vi.fn(async ({ where }: { where: { dedupeKey?: string } }) =>
           notifications.find((n) => n.dedupeKey === where.dedupeKey) ?? null,
         ),
-        create: vi.fn(async ({ data }: any) => {
+        create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
           notifications.push(data);
           return data;
         }),
@@ -284,9 +311,9 @@ describe("duplicate replay and retention safety (#504)", () => {
     };
 
     await Promise.all([
-      dispatchEvent(event, store as IndexerStore),
-      dispatchEvent(event, store as IndexerStore),
-      dispatchEvent(event, store as IndexerStore),
+      dispatchEvent(event, store as unknown as IndexerStore),
+      dispatchEvent(event, store as unknown as IndexerStore),
+      dispatchEvent(event, store as unknown as IndexerStore),
     ]);
 
     expect(job.milestones[0].releasedAmount).toBe("0.1");
@@ -297,7 +324,7 @@ describe("duplicate replay and retention safety (#504)", () => {
   });
 
   it("conserves totals across partial releases and multiple milestones on replay", async () => {
-    const job: any = {
+    const job: TestJob = {
       id: "job_partial",
       escrowId: 11n,
       asset: "USDC",
@@ -321,33 +348,36 @@ describe("duplicate replay and retention safety (#504)", () => {
         },
       ],
     };
-    const processed = new Map<string, any>();
-    const notifications: any[] = [];
-    const store: any = {
+    const processed = new Map<string, ProcessedRow>();
+    const notifications: NotificationRow[] = [];
+    const store = {
       job: {
-        findUnique: vi.fn(async ({ where }: any) => (where.escrowId === 11n ? job : null)),
-        update: vi.fn(async ({ data }: any) => Object.assign(job, data)),
+        findUnique: vi.fn(async ({ where }: { where: { escrowId?: bigint } }) =>
+          where.escrowId === 11n ? job : null,
+        ),
+        update: vi.fn(async ({ data }: { data: Record<string, unknown> }) => Object.assign(job, data)),
       },
       milestone: {
-        update: vi.fn(async ({ where, data }: any) => {
-          const milestone = job.milestones.find((m: any) => m.id === where.id);
+        update: vi.fn(async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+          const milestone = job.milestones.find((m) => m.id === where.id);
           if (milestone) Object.assign(milestone, data);
           return milestone;
         }),
       },
       indexerProcessedEvent: {
-        findUnique: vi.fn(async ({ where }: any) => processed.get(where.id) ?? null),
-        upsert: vi.fn(async ({ create }: any) => {
-          if (processed.has(create.id)) return processed.get(create.id);
+        findUnique: vi.fn(async ({ where }: { where: { id: string } }) => processed.get(where.id) ?? null),
+        upsert: vi.fn(async ({ create }: { create: ProcessedRow }) => {
+          const existing = processed.get(create.id);
+          if (existing) return existing;
           processed.set(create.id, create);
           return create;
         }),
       },
       notification: {
-        findUnique: vi.fn(async ({ where }: any) =>
+        findUnique: vi.fn(async ({ where }: { where: { dedupeKey?: string } }) =>
           notifications.find((n) => n.dedupeKey === where.dedupeKey) ?? null,
         ),
-        create: vi.fn(async ({ data }: any) => {
+        create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
           notifications.push(data);
           return data;
         }),
@@ -373,10 +403,10 @@ describe("duplicate replay and retention safety (#504)", () => {
       }),
     };
 
-    await dispatchEvent(partial, store as IndexerStore);
-    await dispatchEvent(partial, store as IndexerStore);
-    await dispatchEvent(full, store as IndexerStore);
-    await dispatchEvent(full, store as IndexerStore);
+    await dispatchEvent(partial, store as unknown as IndexerStore);
+    await dispatchEvent(partial, store as unknown as IndexerStore);
+    await dispatchEvent(full, store as unknown as IndexerStore);
+    await dispatchEvent(full, store as unknown as IndexerStore);
 
     expect(job.milestones[0].releasedAmount).toBe("0.25");
     expect(job.milestones[0].status).toBe("PENDING");
@@ -384,7 +414,7 @@ describe("duplicate replay and retention safety (#504)", () => {
     expect(job.milestones[1].status).toBe("RELEASED");
     expect(processed.size).toBe(2);
     const totalReleased = job.milestones.reduce(
-      (sum: number, m: any) => sum + Number(m.releasedAmount),
+      (sum, m) => sum + Number(m.releasedAmount),
       0,
     );
     expect(totalReleased).toBeCloseTo(1.25, 6);
