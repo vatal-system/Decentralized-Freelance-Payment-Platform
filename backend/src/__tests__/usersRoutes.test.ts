@@ -18,16 +18,24 @@ const h = vi.hoisted(() => ({
   job: { findMany: vi.fn(), deleteMany: vi.fn() },
   chainEvent: { findMany: vi.fn(), count: vi.fn() },
   user: { findUnique: vi.fn(), update: vi.fn() },
-  message: { findMany: vi.fn() },
+  message: { findMany: vi.fn(), deleteMany: vi.fn(), updateMany: vi.fn() },
   savedJob: { deleteMany: vi.fn() },
   notification: { deleteMany: vi.fn() },
-  userSession: { deleteMany: vi.fn() },
+  userSession: { deleteMany: vi.fn(), updateMany: vi.fn() },
   milestone: { deleteMany: vi.fn() },
-  proposal: { deleteMany: vi.fn() },
+  milestoneChangeRequest: { deleteMany: vi.fn() },
+  proposal: { deleteMany: vi.fn(), updateMany: vi.fn() },
+  deliverable: { deleteMany: vi.fn(), updateMany: vi.fn() },
+  rating: { updateMany: vi.fn() },
+  disputeEvidence: { deleteMany: vi.fn() },
+  emailVerificationToken: { deleteMany: vi.fn() },
+  webhookSubscription: { deleteMany: vi.fn() },
+  authNonce: { deleteMany: vi.fn() },
+  accountErasureAudit: { create: vi.fn() },
 }));
 
-vi.mock("../db", () => ({
-  prisma: {
+vi.mock("../db", () => {
+  const db = {
     job: h.job,
     chainEvent: h.chainEvent,
     user: h.user,
@@ -36,10 +44,23 @@ vi.mock("../db", () => ({
     notification: h.notification,
     userSession: h.userSession,
     milestone: h.milestone,
+    milestoneChangeRequest: h.milestoneChangeRequest,
     proposal: h.proposal,
-    authNonce: {},
-  },
-}));
+    deliverable: h.deliverable,
+    rating: h.rating,
+    disputeEvidence: h.disputeEvidence,
+    emailVerificationToken: h.emailVerificationToken,
+    webhookSubscription: h.webhookSubscription,
+    authNonce: h.authNonce,
+    accountErasureAudit: h.accountErasureAudit,
+  };
+  return {
+    prisma: {
+      ...db,
+      $transaction: async <T>(fn: (tx: typeof db) => Promise<T>) => fn(db),
+    },
+  };
+});
 
 const USER = "GBPLJHDI6RPLS4EEJJTM7EVEV3UNTXLFAACWA63QSTHGLWH5RO3LQ75B";
 const JWT_SECRET = process.env.JWT_SECRET || "development-secret-change-in-production";
@@ -93,7 +114,7 @@ beforeEach(() => {
     ({ where, select }: { where: { stellarAddress: string }; select?: { sessions?: unknown } }) =>
       Promise.resolve(
         select?.sessions
-          ? { id: `auth_${where.stellarAddress}`, sessions: [] }
+          ? { id: `auth_${where.stellarAddress}`, sessions: [{ tokenVersion: 0 }] }
           : { id: `user_${where.stellarAddress}`, stellarAddress: where.stellarAddress },
       ),
   );
@@ -101,16 +122,42 @@ beforeEach(() => {
   h.user.update.mockResolvedValue({});
   h.message.findMany.mockReset();
   h.message.findMany.mockResolvedValue([]);
+  h.message.deleteMany.mockReset();
+  h.message.deleteMany.mockResolvedValue({ count: 0 });
+  h.message.updateMany.mockReset();
+  h.message.updateMany.mockResolvedValue({ count: 0 });
   h.savedJob.deleteMany.mockReset();
   h.savedJob.deleteMany.mockResolvedValue({ count: 0 });
   h.notification.deleteMany.mockReset();
   h.notification.deleteMany.mockResolvedValue({ count: 0 });
   h.userSession.deleteMany.mockReset();
   h.userSession.deleteMany.mockResolvedValue({ count: 0 });
+  h.userSession.updateMany.mockReset();
+  h.userSession.updateMany.mockResolvedValue({ count: 1 });
   h.milestone.deleteMany.mockReset();
   h.milestone.deleteMany.mockResolvedValue({ count: 0 });
+  h.milestoneChangeRequest.deleteMany.mockReset();
+  h.milestoneChangeRequest.deleteMany.mockResolvedValue({ count: 0 });
   h.proposal.deleteMany.mockReset();
   h.proposal.deleteMany.mockResolvedValue({ count: 0 });
+  h.proposal.updateMany.mockReset();
+  h.proposal.updateMany.mockResolvedValue({ count: 0 });
+  h.deliverable.deleteMany.mockReset();
+  h.deliverable.deleteMany.mockResolvedValue({ count: 0 });
+  h.deliverable.updateMany.mockReset();
+  h.deliverable.updateMany.mockResolvedValue({ count: 0 });
+  h.rating.updateMany.mockReset();
+  h.rating.updateMany.mockResolvedValue({ count: 0 });
+  h.disputeEvidence.deleteMany.mockReset();
+  h.disputeEvidence.deleteMany.mockResolvedValue({ count: 0 });
+  h.emailVerificationToken.deleteMany.mockReset();
+  h.emailVerificationToken.deleteMany.mockResolvedValue({ count: 0 });
+  h.webhookSubscription.deleteMany.mockReset();
+  h.webhookSubscription.deleteMany.mockResolvedValue({ count: 0 });
+  h.authNonce.deleteMany.mockReset();
+  h.authNonce.deleteMany.mockResolvedValue({ count: 0 });
+  h.accountErasureAudit.create.mockReset();
+  h.accountErasureAudit.create.mockResolvedValue({ id: "audit-1" });
 });
 
 async function get(path: string) {
@@ -343,7 +390,7 @@ describe("GET /api/users/me/export (Issue #310)", () => {
 
     h.user.findUnique.mockImplementation(({ where, select, include }: any) => {
       if (select?.sessions) {
-        return Promise.resolve({ id: `auth_${where.stellarAddress}`, sessions: [] });
+        return Promise.resolve({ id: `auth_${where.stellarAddress}`, sessions: [{ tokenVersion: 0 }] });
       }
       if (include) {
         return Promise.resolve({
@@ -414,6 +461,85 @@ describe("GET /api/users/me/export (Issue #310)", () => {
     );
     consoleInfoSpy.mockRestore();
   });
+
+  it("restricts exported messages to requester-authored records and strips counterparty identifiers (Issue #537)", async () => {
+    const token = await tokenFor(USER);
+    const consoleInfoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+
+    h.user.findUnique.mockImplementation(({ where, select, include }: any) => {
+      if (select?.sessions) {
+        return Promise.resolve({ id: `auth_${where.stellarAddress}`, sessions: [{ tokenVersion: 0 }] });
+      }
+      if (include) {
+        return Promise.resolve({
+          id: "user-123",
+          stellarAddress: USER,
+          displayName: "Alice Developer",
+          email: "alice@example.com",
+          bio: null,
+          notifyOnDispute: true,
+          notifyOnRelease: true,
+          notifyOnRefund: true,
+          notifyOnProposal: true,
+          notifyOnAssignment: true,
+          createdAt: new Date("2026-01-01T00:00:00.000Z"),
+          jobsAsClient: [
+            { id: "job-1", title: "Audit", clientId: "user-123", freelancerId: "other-freelancer-999", milestones: [] },
+          ],
+          jobsAsFreelancer: [
+            { id: "job-2", title: "UI", clientId: "other-client-888", freelancerId: "user-123", milestones: [] },
+          ],
+          proposals: [],
+          uploadedDeliverables: [],
+          ratingsGiven: [{ id: "r-given", jobId: "job-1", raterId: "user-123", rateeId: "other-freelancer-999", score: 5, comment: "Great" }],
+          ratingsReceived: [{ id: "r-recv", jobId: "job-2", raterId: "other-client-888", rateeId: "user-123", score: 5, comment: "Solid" }],
+          savedJobs: [],
+          notifications: [],
+          messagesSent: [],
+        });
+      }
+      return Promise.resolve({ id: "user-123", stellarAddress: USER });
+    });
+
+    h.message.findMany.mockResolvedValue([
+      {
+        id: "msg-own",
+        jobId: "job-1",
+        senderId: "user-123",
+        body: "My own message",
+        createdAt: new Date("2026-01-02T00:00:00.000Z"),
+        readAt: null,
+        sender: { stellarAddress: USER, displayName: "Alice Developer" },
+      },
+    ]);
+
+    const res = await fetch(`${baseUrl}/api/users/me/export`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as any;
+
+    expect(h.message.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { senderId: "user-123" },
+      }),
+    );
+    const callArg = h.message.findMany.mock.calls[0]?.[0] as any;
+    expect(callArg.where.OR).toBeUndefined();
+    expect(callArg.include).toBeUndefined();
+
+    expect(json.messages).toHaveLength(1);
+    expect(json.messages[0].body).toBe("My own message");
+    expect(json.messages[0].sender).toBeUndefined();
+
+    expect(json.jobs.asClient[0].freelancerId).toBeUndefined();
+    expect(json.jobs.asFreelancer[0].clientId).toBeUndefined();
+    expect(json.ratings.given[0].rateeId).toBeUndefined();
+    expect(json.ratings.received[0].raterId).toBeUndefined();
+
+    consoleInfoSpy.mockRestore();
+  });
 });
 
 describe("DELETE /api/users/me (Issue #310)", () => {
@@ -424,13 +550,17 @@ describe("DELETE /api/users/me (Issue #310)", () => {
 
   it("redacts user personal information, deletes unassociated drafts, and leaves on-chain history intact", async () => {
     const token = await tokenFor(USER);
-    const consoleInfoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
 
+    let erased = false;
     h.user.findUnique.mockImplementation(({ where, select }: any) => {
       if (select?.sessions) {
-        return Promise.resolve({ id: `auth_${where.stellarAddress}`, sessions: [] });
+        return Promise.resolve({
+          id: `auth_${where.stellarAddress}`,
+          erasedAt: erased ? new Date() : null,
+          sessions: [{ tokenVersion: 0 }],
+        });
       }
-      return Promise.resolve({ id: "user-123", stellarAddress: USER });
+      return Promise.resolve({ id: "user-123", stellarAddress: USER, erasedAt: null });
     });
 
     h.job.findMany.mockResolvedValue([
@@ -447,48 +577,82 @@ describe("DELETE /api/users/me (Issue #310)", () => {
     const json = (await res.json()) as any;
     expect(json.redacted).toBe(true);
     expect(json.stellarAddress).toBe(USER);
+    expect(Array.isArray(json.retentionExceptions)).toBe(true);
 
-    // Assert PII redaction on user record
+    // Assert PII & email verification redaction on user record
     expect(h.user.update).toHaveBeenCalledWith({
       where: { id: "user-123" },
-      data: {
+      data: expect.objectContaining({
         displayName: null,
         email: null,
+        emailVerifiedAt: null,
         bio: null,
+        erasedAt: expect.any(Date),
         notifyOnDispute: false,
         notifyOnRelease: false,
         notifyOnRefund: false,
         notifyOnProposal: false,
         notifyOnAssignment: false,
-      },
+        notifyOnCancellation: false,
+        notifyOnReminder: false,
+      }),
     });
 
-    // Assert deletion of unassociated off-chain drafts and personal data
+    // Assert deletion of credentials, tokens, webhooks, bookmarks, notifications
+    expect(h.emailVerificationToken.deleteMany).toHaveBeenCalledWith({ where: { userId: "user-123" } });
+    expect(h.authNonce.deleteMany).toHaveBeenCalledWith({ where: { address: USER } });
+    expect(h.webhookSubscription.deleteMany).toHaveBeenCalledWith({ where: { userId: "user-123" } });
     expect(h.savedJob.deleteMany).toHaveBeenCalledWith({ where: { userId: "user-123" } });
     expect(h.notification.deleteMany).toHaveBeenCalledWith({ where: { userId: "user-123" } });
-    expect(h.userSession.deleteMany).toHaveBeenCalledWith({ where: { userId: "user-123" } });
-
-    expect(h.job.findMany).toHaveBeenCalledWith({
-      where: {
-        clientId: "user-123",
-        escrowId: null,
-        freelancerId: null,
-        status: "CREATED",
-      },
-      select: { id: true },
+    expect(h.userSession.updateMany).toHaveBeenCalledWith({
+      where: { userId: "user-123" },
+      data: { tokenVersion: { increment: 1 }, expiresAt: new Date(0) },
     });
+
+    // Assert draft job cleanup + retained content anonymization
     expect(h.milestone.deleteMany).toHaveBeenCalledWith({
       where: { jobId: { in: ["draft-job-1", "draft-job-2"] } },
     });
     expect(h.job.deleteMany).toHaveBeenCalledWith({
       where: { id: { in: ["draft-job-1", "draft-job-2"] } },
     });
+    expect(h.proposal.deleteMany).toHaveBeenCalledWith({
+      where: { freelancerId: "user-123", status: { not: "ACCEPTED" } },
+    });
+    expect(h.proposal.updateMany).toHaveBeenCalledWith({
+      where: { freelancerId: "user-123", status: "ACCEPTED" },
+      data: { coverLetter: null },
+    });
+    expect(h.message.updateMany).toHaveBeenCalledWith({
+      where: { senderId: "user-123" },
+      data: { body: "[erased by user]" },
+    });
+    expect(h.deliverable.updateMany).toHaveBeenCalledWith({
+      where: { uploadedById: "user-123" },
+      data: { description: null },
+    });
+    expect(h.rating.updateMany).toHaveBeenCalledWith({
+      where: { raterId: "user-123" },
+      data: { comment: null },
+    });
+    expect(h.disputeEvidence.deleteMany).toHaveBeenCalledWith({
+      where: { authorId: "user-123", dispute: { status: "PENDING" } },
+    });
 
-    // Assert audit logging
-    expect(consoleInfoSpy).toHaveBeenCalledWith(
-      expect.stringContaining(`[audit] GDPR account erasure executed for user ${USER}`),
-    );
-    consoleInfoSpy.mockRestore();
+    // Assert non-PII erasure audit record
+    expect(h.accountErasureAudit.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        userId: "user-123",
+        erasedAt: expect.any(Date),
+      }),
+    });
+
+    // Assert old JWT is rejected after erasure
+    erased = true;
+    const afterRes = await fetch(`${baseUrl}/api/users/me`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(afterRes.status).toBe(401);
   });
 });
 

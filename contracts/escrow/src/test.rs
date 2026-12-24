@@ -45,9 +45,24 @@ fn milestones(env: &Env, amounts: &[i128]) -> Vec<Milestone> {
     v
 }
 
+/// Milestones with explicit per-milestone reclaim deadlines.
+fn milestones_with_deadlines(env: &Env, entries: &[(i128, u64)]) -> Vec<Milestone> {
+    let mut v = Vec::new(env);
+    for (amount, deadline) in entries {
+        v.push_back(Milestone {
+            amount: *amount,
+            released: false,
+            released_amount: 0,
+            deadline: *deadline,
+        });
+    }
+    v
+}
+
 struct Fixture {
     env: Env,
     escrow: Address,
+    admin: Address,
     client: Address,
     freelancer: Address,
     token: Address,
@@ -63,10 +78,12 @@ fn fixture() -> Fixture {
     let token = deploy_token(&env, &Address::generate(&env));
     StellarAssetClient::new(&env, &token).mint(&client, &10_000);
 
-    let escrow = env.register(EscrowContract, ());
+    let admin = Address::generate(&env);
+    let escrow = env.register(EscrowContract, (&admin,));
     Fixture {
         env,
         escrow,
+        admin,
         client,
         freelancer,
         token,
@@ -90,6 +107,21 @@ impl Fixture {
             &self.token,
             &milestones(&self.env, amounts),
             &10_000,
+        );
+        self.c().fund(&id);
+        id
+    }
+
+    /// Create a funded escrow whose milestones carry reclaim deadlines. The
+    /// escrow-level expiry is far in the future so `reclaim_expired` is never
+    /// what settles these tests.
+    fn escrow_with_deadlines(&self, entries: &[(i128, u64)]) -> u64 {
+        let id = self.c().create(
+            &self.client,
+            &self.freelancer,
+            &self.token,
+            &milestones_with_deadlines(&self.env, entries),
+            &100_000,
         );
         self.c().fund(&id);
         id
@@ -120,6 +152,27 @@ fn field<T: TryFromVal<Env, Val>>(env: &Env, data: &Val, name: &str) -> T {
     let map = Map::<Symbol, Val>::try_from_val(env, data).unwrap();
     let value = map.get(Symbol::new(env, name)).unwrap();
     T::try_from_val(env, &value).unwrap()
+}
+
+/// Collect `(index, amount)` from every `milestone_refunded` event.
+fn milestone_refunded_events(env: &Env) -> std::vec::Vec<(u32, i128)> {
+    let mut out = std::vec::Vec::new();
+    for e in env.events().all().events() {
+        let xdr::ContractEventBody::V0(body) = &e.body;
+        let Some(topic0) = body.topics.first() else {
+            continue;
+        };
+        let topic_val = Val::try_from_val(env, topic0).unwrap();
+        if Symbol::try_from_val(env, &topic_val).unwrap() != Symbol::new(env, "milestone_refunded")
+        {
+            continue;
+        }
+        let data = Val::try_from_val(env, &body.data).unwrap();
+        let index: u32 = field(env, &data, "index");
+        let amount: i128 = field(env, &data, "amount");
+        out.push((index, amount));
+    }
+    out
 }
 
 /// Decode the `#[topic]` field (`topic[1]`) of the first event named `name`.
@@ -473,6 +526,71 @@ fn update_milestones_accepts_max_milestones() {
 }
 
 #[test]
+fn create_rejects_invalid_milestone_deadlines() {
+    let f = fixture();
+    // Ledger time is 1_000 and the expiry is 10_000: past, "now" and
+    // post-expiry deadlines are invalid.
+    for deadline in [1u64, 999, 1_000, 10_001, u64::MAX] {
+        let res = f.c().try_create(
+            &f.client,
+            &f.freelancer,
+            &f.token,
+            &milestones_with_deadlines(&f.env, &[(300, 2_000), (700, deadline)]),
+            &10_000,
+        );
+        assert!(
+            matches!(res, Err(Ok(EscrowError::InvalidMilestoneDeadline))),
+            "deadline {deadline} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn create_accepts_zero_future_and_expiry_milestone_deadlines() {
+    let f = fixture();
+    for deadline in [0u64, 1_001, 2_000, 10_000] {
+        let id = f.c().create(
+            &f.client,
+            &f.freelancer,
+            &f.token,
+            &milestones_with_deadlines(&f.env, &[(300, deadline)]),
+            &10_000,
+        );
+        assert_eq!(f.c().get(&id).milestones.get(0).unwrap().deadline, deadline);
+    }
+}
+
+#[test]
+fn update_milestones_rejects_invalid_milestone_deadlines() {
+    let f = fixture();
+    let id = f.c().create(
+        &f.client,
+        &f.freelancer,
+        &f.token,
+        &milestones(&f.env, &[300, 700]),
+        &10_000,
+    );
+    for deadline in [1u64, 1_000, 10_001] {
+        let res = f.c().try_update_milestones(
+            &id,
+            &milestones_with_deadlines(&f.env, &[(1_000, deadline)]),
+        );
+        assert!(
+            matches!(res, Err(Ok(EscrowError::InvalidMilestoneDeadline))),
+            "deadline {deadline} must be rejected"
+        );
+    }
+    // Nothing was replaced by the rejected updates.
+    assert_eq!(f.c().get(&id).milestones.len(), 2);
+
+    f.c().update_milestones(
+        &id,
+        &milestones_with_deadlines(&f.env, &[(400, 0), (600, 10_000)]),
+    );
+    assert_eq!(f.c().get(&id).milestones.get(1).unwrap().deadline, 10_000);
+}
+
+#[test]
 fn update_milestones_rejects_too_many_milestones() {
     let f = fixture();
     let id = f.c().create(
@@ -662,7 +780,7 @@ fn cancel_unknown_escrow_is_rejected() {
 #[test]
 fn cancel_is_blocked_while_paused() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     let dispute = Address::generate(&f.env);
     f.c().init(&admin, &dispute);
     let id = f.c().create(
@@ -1008,7 +1126,7 @@ fn partial_release_exceeding_remaining_is_rejected() {
 #[test]
 fn dispute_after_partial_releases_only_splits_unreleased_balance() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     let dispute = Address::generate(&f.env);
     init_escrow(&f, &admin, &dispute);
 
@@ -1055,6 +1173,9 @@ fn reclaim_expired_after_partial_release_refunds_only_unreleased_stroops() {
 
     // Client reclaims expired escrow
     f.c().reclaim_expired(&id);
+    let ev = event_data(&f.env, "refunded");
+    let refunded_total: i128 = field(&f.env, &ev, "amount");
+    let milestone_events = milestone_refunded_events(&f.env);
 
     // Unreleased balance was: (400 - 150) + 600 = 850
     // Client had 9,000 left after funding 1,000. Reclaim adds 850 -> 9,850.
@@ -1065,9 +1186,102 @@ fn reclaim_expired_after_partial_release_refunds_only_unreleased_stroops() {
     assert_eq!(f.balance(&f.escrow), 0);
     assert_eq!(f.c().get(&id).status, EscrowStatus::Refunded);
 
+    // Milestone-level settlement marks every refunded milestone as settled in
+    // full; per-milestone refunded amounts are carried by milestone_refunded.
+    let data = f.c().get(&id);
+    let m0 = data.milestones.get(0).unwrap();
+    assert!(m0.released, "refunded milestone is settled");
+    assert_eq!(m0.released_amount, 400);
+    let m1 = data.milestones.get(1).unwrap();
+    assert!(m1.released, "refunded milestone is settled");
+    assert_eq!(m1.released_amount, 600);
+
+    assert_eq!(refunded_total, 850);
+    assert_eq!(milestone_events, std::vec![(0, 250), (1, 600)]);
+
     // Second reclaim is rejected
     let res = f.c().try_reclaim_expired(&id);
     assert!(matches!(res, Err(Ok(EscrowError::InvalidStatus))));
+
+    // No milestone can be released or reclaimed after the terminal refund.
+    let res = f.c().try_release_milestone(&id, &0);
+    assert!(matches!(res, Err(Ok(EscrowError::InvalidStatus))));
+    let res = f.c().try_release_partial(&id, &0, &1);
+    assert!(matches!(res, Err(Ok(EscrowError::InvalidStatus))));
+    let res = f.c().try_reclaim_milestone(&id, &0);
+    assert!(matches!(res, Err(Ok(EscrowError::InvalidStatus))));
+}
+
+#[test]
+fn reclaim_expired_marks_all_unreleased_milestones_refunded() {
+    let f = fixture();
+    let id = f.funded(&[300, 700]);
+
+    f.env.ledger().set_timestamp(10_001);
+    f.c().reclaim_expired(&id);
+    let ev = event_data(&f.env, "refunded");
+    let refunded_total: i128 = field(&f.env, &ev, "amount");
+    let milestone_events = milestone_refunded_events(&f.env);
+
+    assert_eq!(f.balance(&f.client), 10_000);
+    assert_eq!(f.balance(&f.escrow), 0);
+    assert_eq!(f.c().get(&id).status, EscrowStatus::Refunded);
+
+    let data = f.c().get(&id);
+    for i in 0..2u32 {
+        let m = data.milestones.get(i).unwrap();
+        assert!(m.released, "milestone {i} must be marked settled");
+        assert_eq!(m.released_amount, m.amount);
+    }
+
+    assert_eq!(refunded_total, 1_000);
+    assert_eq!(milestone_events, std::vec![(0, 300), (1, 700)]);
+
+    // Release and reclaim paths are all rejected after the terminal refund.
+    assert!(matches!(
+        f.c().try_release_milestone(&id, &0),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
+    assert!(matches!(
+        f.c().try_release_partial(&id, &1, &1),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
+    assert!(matches!(
+        f.c().try_reclaim_milestone(&id, &0),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
+    assert!(matches!(
+        f.c().try_reclaim_expired(&id),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
+}
+
+#[test]
+fn reclaim_expired_preserves_already_released_milestones() {
+    let f = fixture();
+    let id = f.funded(&[400, 600]);
+    f.c().release_milestone(&id, &0); // 400 paid in full
+
+    f.env.ledger().set_timestamp(10_001);
+    f.c().reclaim_expired(&id);
+    let ev = event_data(&f.env, "refunded");
+    let refunded_total: i128 = field(&f.env, &ev, "amount");
+    let milestone_events = milestone_refunded_events(&f.env);
+
+    assert_eq!(f.balance(&f.freelancer), 400);
+    assert_eq!(f.balance(&f.client), 9_000 + 600);
+    assert_eq!(f.balance(&f.escrow), 0);
+
+    let data = f.c().get(&id);
+    let m0 = data.milestones.get(0).unwrap();
+    assert!(m0.released);
+    assert_eq!(m0.released_amount, 400, "paid milestone stays paid");
+    let m1 = data.milestones.get(1).unwrap();
+    assert!(m1.released, "refunded milestone is settled");
+    assert_eq!(m1.released_amount, 600);
+
+    assert_eq!(refunded_total, 600);
+    assert_eq!(milestone_events, std::vec![(1, 600)]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1137,7 +1351,7 @@ fn resolve_before_init_is_rejected() {
 #[test]
 fn resolve_when_not_disputed_is_rejected() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     let dispute = Address::generate(&f.env);
     init_escrow(&f, &admin, &dispute);
     let id = f.funded(&[1_000]);
@@ -1148,7 +1362,7 @@ fn resolve_when_not_disputed_is_rejected() {
 #[test]
 fn resolve_with_wrong_share_sum_is_rejected() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     let dispute = Address::generate(&f.env);
     init_escrow(&f, &admin, &dispute);
     let id = f.funded(&[400, 600]);
@@ -1165,7 +1379,7 @@ fn resolve_with_wrong_share_sum_is_rejected() {
 #[test]
 fn resolve_distributes_funds_and_completes() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     let dispute = Address::generate(&f.env);
     init_escrow(&f, &admin, &dispute);
 
@@ -1186,7 +1400,7 @@ fn resolve_distributes_funds_and_completes() {
 #[test]
 fn resolve_only_refunds_unreleased_milestones() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     let dispute = Address::generate(&f.env);
     init_escrow(&f, &admin, &dispute);
 
@@ -1242,6 +1456,236 @@ fn reclaim_from_disputed_is_rejected() {
 }
 
 // ---------------------------------------------------------------------------
+// reclaim_milestone
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reclaim_milestone_refunds_only_the_overdue_milestones_remainder() {
+    let f = fixture();
+    let id = f.escrow_with_deadlines(&[(400, 2_000), (600, 3_000)]);
+    assert_eq!(f.balance(&f.client), 9_000, "the full amount was funded");
+
+    f.env.ledger().set_timestamp(2_500); // milestone 0 overdue, milestone 1 not
+    f.c().reclaim_milestone(&id, &0);
+
+    assert_eq!(f.balance(&f.client), 9_400);
+    assert_eq!(f.balance(&f.freelancer), 0);
+    assert_eq!(f.balance(&f.escrow), 600, "milestone 1 stays funded");
+
+    let data = f.c().get(&id);
+    assert_eq!(
+        data.status,
+        EscrowStatus::Active,
+        "the escrow stays open while another milestone is outstanding"
+    );
+    let m0 = data.milestones.get(0).unwrap();
+    assert!(m0.released, "the reclaimed milestone is settled");
+    assert_eq!(m0.released_amount, 400);
+    let m1 = data.milestones.get(1).unwrap();
+    assert!(!m1.released, "the other milestone is untouched");
+    assert_eq!(m1.released_amount, 0);
+}
+
+#[test]
+fn reclaim_milestone_refunds_only_the_unreleased_part_of_a_partially_paid_milestone() {
+    let f = fixture();
+    let id = f.escrow_with_deadlines(&[(400, 2_000)]);
+    f.c().release_partial(&id, &0, &150);
+    assert_eq!(f.balance(&f.freelancer), 150);
+
+    f.env.ledger().set_timestamp(2_001);
+    f.c().reclaim_milestone(&id, &0);
+
+    // Only the remaining 250 comes back; the 150 already paid is not clawed back.
+    assert_eq!(f.balance(&f.freelancer), 150);
+    assert_eq!(f.balance(&f.client), 9_600 + 250);
+    assert_eq!(f.balance(&f.escrow), 0);
+    assert_eq!(f.c().get(&id).status, EscrowStatus::Refunded);
+}
+
+#[test]
+fn reclaim_milestone_before_deadline_is_rejected() {
+    let f = fixture();
+    let id = f.escrow_with_deadlines(&[(1_000, 2_000)]);
+
+    let res = f.c().try_reclaim_milestone(&id, &0);
+    assert!(matches!(res, Err(Ok(EscrowError::NotExpired))));
+
+    // The comparison is strict (`now > deadline`), matching `reclaim_expired`.
+    f.env.ledger().set_timestamp(2_000);
+    let res = f.c().try_reclaim_milestone(&id, &0);
+    assert!(matches!(res, Err(Ok(EscrowError::NotExpired))));
+
+    assert_eq!(f.balance(&f.escrow), 1_000, "nothing was refunded");
+    assert_eq!(f.c().get(&id).status, EscrowStatus::Active);
+}
+
+#[test]
+fn reclaim_milestone_without_a_deadline_is_rejected() {
+    // `deadline == 0` means "no deadline": such a milestone can never be
+    // overdue, so only `reclaim_expired` (the escrow-level expiry) can refund it.
+    let f = fixture();
+    let id = f.funded(&[1_000]);
+    f.env.ledger().set_timestamp(50_000);
+
+    let res = f.c().try_reclaim_milestone(&id, &0);
+    assert!(matches!(res, Err(Ok(EscrowError::NotExpired))));
+    assert_eq!(f.balance(&f.escrow), 1_000);
+}
+
+#[test]
+fn reclaimed_milestone_cannot_be_released_or_reclaimed_again() {
+    let f = fixture();
+    // Two milestones so the escrow stays `Active` after the first is reclaimed.
+    let id = f.escrow_with_deadlines(&[(1_000, 2_000), (1_000, 3_000)]);
+    f.env.ledger().set_timestamp(2_001);
+    f.c().reclaim_milestone(&id, &0);
+    assert_eq!(f.c().get(&id).status, EscrowStatus::Active);
+
+    // The freelancer cannot be paid the funds the client already took back.
+    let res = f.c().try_release_milestone(&id, &0);
+    assert!(matches!(
+        res,
+        Err(Ok(EscrowError::MilestoneAlreadyReleased))
+    ));
+    let res = f.c().try_release_partial(&id, &0, &1);
+    assert!(matches!(
+        res,
+        Err(Ok(EscrowError::MilestoneAlreadyReleased))
+    ));
+    // And the client cannot refund the same funds twice.
+    let res = f.c().try_reclaim_milestone(&id, &0);
+    assert!(matches!(
+        res,
+        Err(Ok(EscrowError::MilestoneAlreadyReleased))
+    ));
+
+    assert_eq!(f.balance(&f.freelancer), 0);
+    assert_eq!(f.balance(&f.escrow), 1_000, "milestone 1 is still funded");
+}
+
+#[test]
+fn reclaim_milestone_out_of_bounds_is_rejected() {
+    let f = fixture();
+    let id = f.escrow_with_deadlines(&[(1_000, 2_000)]);
+    f.env.ledger().set_timestamp(2_001);
+
+    let res = f.c().try_reclaim_milestone(&id, &1);
+    assert!(matches!(
+        res,
+        Err(Ok(EscrowError::MilestoneIndexOutOfBounds))
+    ));
+    assert_eq!(f.balance(&f.escrow), 1_000);
+}
+
+#[test]
+fn reclaim_milestone_on_an_unfunded_escrow_is_rejected() {
+    let f = fixture();
+    let id = f.c().create(
+        &f.client,
+        &f.freelancer,
+        &f.token,
+        &milestones_with_deadlines(&f.env, &[(1_000, 1_500)]),
+        &100_000,
+    );
+    f.env.ledger().set_timestamp(2_000);
+
+    let res = f.c().try_reclaim_milestone(&id, &0);
+    assert!(matches!(res, Err(Ok(EscrowError::InvalidStatus))));
+    assert_eq!(f.c().get(&id).status, EscrowStatus::Created);
+}
+
+#[test]
+fn reclaim_milestone_from_a_disputed_escrow_is_rejected() {
+    let f = fixture();
+    let id = f.escrow_with_deadlines(&[(1_000, 2_000)]);
+    f.c().open_dispute(&id, &f.client);
+    f.env.ledger().set_timestamp(2_001);
+
+    // Frozen funds belong to the panel until its ruling or the dispute timelock.
+    let res = f.c().try_reclaim_milestone(&id, &0);
+    assert!(matches!(res, Err(Ok(EscrowError::InvalidStatus))));
+    assert_eq!(f.balance(&f.escrow), 1_000);
+}
+
+#[test]
+fn reclaiming_the_last_outstanding_milestone_closes_the_escrow_as_refunded() {
+    let f = fixture();
+    let id = f.escrow_with_deadlines(&[(400, 2_000), (600, 2_000)]);
+    f.c().release_milestone(&id, &0); // 400 paid to the freelancer
+    f.env.ledger().set_timestamp(2_001);
+
+    f.c().reclaim_milestone(&id, &1);
+
+    assert_eq!(f.balance(&f.freelancer), 400);
+    assert_eq!(f.balance(&f.client), 9_000 + 600);
+    assert_eq!(f.balance(&f.escrow), 0);
+    assert_eq!(f.c().get(&id).status, EscrowStatus::Refunded);
+
+    // A closed escrow cannot be extended by releasing into it.
+    let res = f.c().try_release_milestone(&id, &1);
+    assert!(matches!(res, Err(Ok(EscrowError::InvalidStatus))));
+}
+
+#[test]
+fn reclaiming_one_milestone_leaves_the_others_releasable() {
+    let f = fixture();
+    let id = f.escrow_with_deadlines(&[(400, 2_000), (600, 3_000)]);
+    f.env.ledger().set_timestamp(2_500);
+    f.c().reclaim_milestone(&id, &0);
+
+    // The escrow is still Active, so the remaining milestone can still be paid.
+    f.c().release_milestone(&id, &1);
+    assert_eq!(f.balance(&f.freelancer), 600);
+    assert_eq!(f.balance(&f.escrow), 0);
+    assert_eq!(f.c().get(&id).status, EscrowStatus::Completed);
+}
+
+#[test]
+fn milestone_reclaimed_event_carries_index_and_amount_refunded() {
+    let f = fixture();
+    let id = f.escrow_with_deadlines(&[(400, 2_000)]);
+    f.c().release_partial(&id, &0, &150);
+    f.env.ledger().set_timestamp(2_001);
+    f.c().reclaim_milestone(&id, &0);
+
+    let data = event_data(&f.env, "milestone_reclaimed");
+    let index: u32 = field(&f.env, &data, "index");
+    let amount: i128 = field(&f.env, &data, "amount");
+    let escrow_id: u64 = event_topic1(&f.env, "milestone_reclaimed");
+    assert_eq!(escrow_id, id);
+    assert_eq!(index, 0);
+    assert_eq!(amount, 250, "the event reports what this call refunded");
+}
+
+#[test]
+fn reclaim_milestone_unknown_escrow_is_rejected() {
+    let f = fixture();
+    let res = f.c().try_reclaim_milestone(&999, &0);
+    assert!(matches!(res, Err(Ok(EscrowError::NotFound))));
+}
+
+#[test]
+fn reclaim_milestone_is_blocked_while_paused() {
+    let f = fixture();
+    let admin = f.admin.clone();
+    let dispute = Address::generate(&f.env);
+    f.c().init(&admin, &dispute);
+    let id = f.escrow_with_deadlines(&[(1_000, 2_000)]);
+    f.env.ledger().set_timestamp(2_001);
+
+    f.c().pause();
+    assert!(matches!(
+        f.c().try_reclaim_milestone(&id, &0),
+        Err(Ok(EscrowError::Paused))
+    ));
+
+    f.c().unpause();
+    f.c().reclaim_milestone(&id, &0);
+    assert_eq!(f.balance(&f.escrow), 0);
+}
+
+// ---------------------------------------------------------------------------
 // reclaim_after_dispute_timeout
 // ---------------------------------------------------------------------------
 
@@ -1264,17 +1708,97 @@ fn reclaim_after_dispute_timeout_refunds_unreleased() {
 
     f.env.ledger().set_timestamp(deadline + 1);
     f.c().reclaim_after_dispute_timeout(&id);
+    let ev = event_data(&f.env, "refunded");
+    let refunded_total: i128 = field(&f.env, &ev, "amount");
+    let milestone_events = milestone_refunded_events(&f.env);
 
     assert_eq!(f.balance(&f.client), 9_000 + 600);
     assert_eq!(f.balance(&f.freelancer), 400);
     assert_eq!(f.balance(&f.escrow), 0);
     assert_eq!(f.c().get(&id).status, EscrowStatus::Refunded);
+
+    // Milestone-level settlement: the paid milestone stays paid, the
+    // unreleased milestone is marked refunded with its full amount.
+    let data = f.c().get(&id);
+    let m0 = data.milestones.get(0).unwrap();
+    assert!(m0.released);
+    assert_eq!(m0.released_amount, 400);
+    let m1 = data.milestones.get(1).unwrap();
+    assert!(m1.released, "refunded milestone is settled");
+    assert_eq!(m1.released_amount, 600);
+
+    assert_eq!(refunded_total, 600);
+    assert_eq!(milestone_events, std::vec![(1, 600)]);
+
+    // Subsequent release/reclaim calls are rejected after the terminal refund.
+    assert!(matches!(
+        f.c().try_release_milestone(&id, &1),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
+    assert!(matches!(
+        f.c().try_release_partial(&id, &1, &1),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
+    assert!(matches!(
+        f.c().try_reclaim_milestone(&id, &1),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
+    assert!(matches!(
+        f.c().try_reclaim_after_dispute_timeout(&id),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
+}
+
+#[test]
+fn reclaim_after_dispute_timeout_after_partial_release_marks_refunded_amounts() {
+    let f = fixture();
+    let id = f.funded(&[400, 600]);
+    f.c().release_partial(&id, &0, &150);
+    f.c().open_dispute(&id, &f.client);
+
+    let deadline = f.c().dispute_deadline(&id);
+    f.env.ledger().set_timestamp(deadline + 1);
+    f.c().reclaim_after_dispute_timeout(&id);
+    let ev = event_data(&f.env, "refunded");
+    let refunded_total: i128 = field(&f.env, &ev, "amount");
+    let milestone_events = milestone_refunded_events(&f.env);
+
+    // Unreleased balance was (400 - 150) + 600 = 850.
+    assert_eq!(f.balance(&f.client), 9_000 + 850);
+    assert_eq!(f.balance(&f.freelancer), 150);
+    assert_eq!(f.balance(&f.escrow), 0);
+    assert_eq!(f.c().get(&id).status, EscrowStatus::Refunded);
+
+    let data = f.c().get(&id);
+    let m0 = data.milestones.get(0).unwrap();
+    assert!(m0.released, "refunded milestone is settled");
+    assert_eq!(m0.released_amount, 400);
+    let m1 = data.milestones.get(1).unwrap();
+    assert!(m1.released, "refunded milestone is settled");
+    assert_eq!(m1.released_amount, 600);
+
+    assert_eq!(refunded_total, 850);
+    assert_eq!(milestone_events, std::vec![(0, 250), (1, 600)]);
+
+    // No milestone can be released or reclaimed after the terminal refund.
+    assert!(matches!(
+        f.c().try_release_milestone(&id, &0),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
+    assert!(matches!(
+        f.c().try_release_partial(&id, &0, &1),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
+    assert!(matches!(
+        f.c().try_reclaim_milestone(&id, &0),
+        Err(Ok(EscrowError::InvalidStatus))
+    ));
 }
 
 #[test]
 fn dispute_timeout_is_configurable_and_applies_to_new_disputes() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     let dispute = Address::generate(&f.env);
     init_escrow(&f, &admin, &dispute);
 
@@ -1290,12 +1814,33 @@ fn dispute_timeout_is_configurable_and_applies_to_new_disputes() {
 #[test]
 fn zero_dispute_timeout_is_rejected() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     let dispute = Address::generate(&f.env);
     init_escrow(&f, &admin, &dispute);
 
     let res = f.c().try_set_dispute_timeout(&0);
     assert!(matches!(res, Err(Ok(EscrowError::InvalidDisputeTimeout))));
+}
+
+#[test]
+fn dispute_timeout_is_capped_at_the_maximum_escrow_duration() {
+    let f = fixture();
+    let admin = f.admin.clone();
+    let dispute = Address::generate(&f.env);
+    init_escrow(&f, &admin, &dispute);
+
+    let res = f
+        .c()
+        .try_set_dispute_timeout(&(MAX_ESCROW_DURATION_SECONDS + 1));
+    assert!(matches!(res, Err(Ok(EscrowError::InvalidDisputeTimeout))));
+
+    f.c().set_dispute_timeout(&MAX_ESCROW_DURATION_SECONDS);
+    let id = f.funded(&[1_000]);
+    f.c().open_dispute(&id, &f.client);
+    assert_eq!(
+        f.c().dispute_deadline(&id),
+        1_000 + MAX_ESCROW_DURATION_SECONDS
+    );
 }
 
 #[test]
@@ -1316,7 +1861,7 @@ fn reclaim_after_dispute_timeout_on_active_is_rejected() {
 #[test]
 fn late_ruling_after_timeout_reclaim_cannot_double_spend() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     let dispute = Address::generate(&f.env);
     init_escrow(&f, &admin, &dispute);
 
@@ -1422,9 +1967,20 @@ fn dispute_deadline_without_an_open_dispute_is_not_found() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn init_rejects_a_front_runner() {
+    let f = fixture();
+    let attacker = Address::generate(&f.env);
+    let dispute = Address::generate(&f.env);
+    let res = f.c().try_init(&attacker, &dispute);
+    assert!(matches!(res, Err(Ok(EscrowError::Unauthorized))));
+    // The deployer can still initialize afterwards.
+    f.c().init(&f.admin, &dispute);
+}
+
+#[test]
 fn init_twice_is_rejected() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     let dispute = Address::generate(&f.env);
     init_escrow(&f, &admin, &dispute);
     let res = f.c().try_init(&admin, &dispute);
@@ -1437,7 +1993,7 @@ const ACCOUNT_ADDRESS: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 #[test]
 fn init_rejects_invalid_dispute_contract() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     let invalid = [
         admin.clone(),
         f.escrow.clone(),
@@ -1455,7 +2011,7 @@ fn init_rejects_invalid_dispute_contract() {
 #[test]
 fn set_dispute_contract_rejects_invalid_dispute_contract() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     let dispute = Address::generate(&f.env);
     init_escrow(&f, &admin, &dispute);
     let invalid = [
@@ -1475,7 +2031,7 @@ fn set_dispute_contract_rejects_invalid_dispute_contract() {
 #[test]
 fn pause_blocks_escrow_changes_until_admin_unpauses() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     let dispute = Address::generate(&f.env);
     f.c().init(&admin, &dispute);
     let id = f.c().create(
@@ -1519,7 +2075,7 @@ fn pause_blocks_escrow_changes_until_admin_unpauses() {
 #[should_panic]
 fn pause_requires_admin_authorization() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     f.c().init(&admin, &Address::generate(&f.env));
     f.env.set_auths(&[]);
     f.c().pause();
@@ -1537,7 +2093,7 @@ fn set_code_before_init_is_rejected() {
 #[should_panic]
 fn set_code_requires_admin_authorization() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     f.c().init(&admin, &Address::generate(&f.env));
     f.env.set_auths(&[]);
     f.c().set_code(&BytesN::from_array(&f.env, &[7u8; 32]));
@@ -1557,7 +2113,7 @@ fn get_unknown_escrow_is_rejected() {
 #[test]
 fn set_dispute_contract_only_proposes_until_timelock_elapses() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     let old_dispute = Address::generate(&f.env);
     let new_dispute = Address::generate(&f.env);
     init_escrow(&f, &admin, &old_dispute);
@@ -1586,7 +2142,7 @@ fn set_dispute_contract_only_proposes_until_timelock_elapses() {
 #[test]
 fn apply_dispute_contract_rotates_and_emits_event_after_timelock() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     let old_dispute = Address::generate(&f.env);
     let new_dispute = Address::generate(&f.env);
     init_escrow(&f, &admin, &old_dispute);
@@ -1620,7 +2176,7 @@ fn apply_dispute_contract_rotates_and_emits_event_after_timelock() {
 #[test]
 fn apply_dispute_contract_without_proposal_is_rejected() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     init_escrow(&f, &admin, &Address::generate(&f.env));
     let res = f.c().try_apply_dispute_contract();
     assert!(matches!(
@@ -1632,7 +2188,7 @@ fn apply_dispute_contract_without_proposal_is_rejected() {
 #[test]
 fn cancel_dispute_contract_change_clears_pending_proposal() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     let old_dispute = Address::generate(&f.env);
     let new_dispute = Address::generate(&f.env);
     init_escrow(&f, &admin, &old_dispute);
@@ -1664,7 +2220,7 @@ fn cancel_dispute_contract_change_clears_pending_proposal() {
 #[test]
 fn re_proposing_replaces_pending_and_restarts_timelock() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     init_escrow(&f, &admin, &Address::generate(&f.env));
     let first = Address::generate(&f.env);
     let second = Address::generate(&f.env);
@@ -1702,7 +2258,7 @@ fn create_requires_client_auth() {
     let client = Address::generate(&env);
     let freelancer = Address::generate(&env);
     let token = deploy_token(&env, &Address::generate(&env));
-    let escrow = env.register(EscrowContract, ());
+    let escrow = env.register(EscrowContract, (&client,));
     let c = EscrowContractClient::new(&env, &escrow);
     c.create(
         &client,
@@ -1718,8 +2274,8 @@ fn create_requires_client_auth() {
 fn init_requires_admin_auth() {
     // Fresh env with no mocked auths: `admin.require_auth()` must panic.
     let env = Env::default();
-    let escrow = env.register(EscrowContract, ());
     let admin = Address::generate(&env);
+    let escrow = env.register(EscrowContract, (&admin,));
     let dispute = Address::generate(&env);
     EscrowContractClient::new(&env, &escrow).init(&admin, &dispute);
 }
@@ -1728,11 +2284,22 @@ fn init_requires_admin_auth() {
 #[should_panic]
 fn set_dispute_timeout_requires_admin_auth() {
     let f = fixture();
-    let admin = Address::generate(&f.env);
+    let admin = f.admin.clone();
     let dispute = Address::generate(&f.env);
     init_escrow(&f, &admin, &dispute);
     f.env.set_auths(&[]);
     f.c().set_dispute_timeout(&120);
+}
+
+#[test]
+#[should_panic]
+fn reclaim_milestone_requires_client_auth() {
+    // Only the client's authorization can release funds back to the client.
+    let f = fixture();
+    let id = f.escrow_with_deadlines(&[(1_000, 2_000)]);
+    f.env.ledger().set_timestamp(2_001);
+    f.env.set_auths(&[]);
+    f.c().reclaim_milestone(&id, &0);
 }
 
 #[test]
@@ -1843,9 +2410,11 @@ fn create_raw(f: &Fixture, milestones_xdr: &str) -> Result<u64, std::string::Str
         std::string::String::from("milestones rejected: cannot convert to Milestone vec")
     })?;
 
+    // Expiry leaves room for the pinned deadline (1_700_000_000).
+    let expiry = f.env.ledger().timestamp() + 2_000_000;
     let res = f
         .c()
-        .try_create(&f.client, &f.freelancer, &f.token, &milestones, &10_000);
+        .try_create(&f.client, &f.freelancer, &f.token, &milestones, &expiry);
 
     match res {
         Ok(Ok(id)) => Ok(id),
@@ -1859,6 +2428,8 @@ fn create_raw(f: &Fixture, milestones_xdr: &str) -> Result<u64, std::string::Str
 #[test]
 fn create_accepts_the_backends_pinned_milestone_xdr() {
     let f = fixture();
+    // The pinned second milestone's deadline must be in the future.
+    f.env.ledger().set_timestamp(1_699_000_000);
 
     let id = create_raw(&f, BACKEND_MILESTONES_XDR).expect("the pinned encoding must be accepted");
 
@@ -1890,6 +2461,235 @@ fn create_rejects_milestone_maps_whose_keys_are_not_sorted() {
         err.contains("rejected") || err.contains("does not parse"),
         "unexpected failure: {err}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Dispute bonds and anti-griefing limits (#520)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dispute_bond_and_limit_config_views_and_events() {
+    let f = fixture();
+    let admin = f.admin.clone();
+    let dispute = Address::generate(&f.env);
+    init_escrow(&f, &admin, &dispute);
+
+    assert_eq!(f.c().dispute_bond(), 0);
+    assert_eq!(f.c().max_active_disputes(), 5);
+
+    f.c().set_dispute_bond(&250);
+    let data = event_data(&f.env, "dispute_bond_updated");
+    let decoded_admin: Address = event_topic1(&f.env, "dispute_bond_updated");
+    let old_bond: i128 = field(&f.env, &data, "old_bond");
+    let new_bond: i128 = field(&f.env, &data, "new_bond");
+    assert_eq!(decoded_admin, admin);
+    assert_eq!(old_bond, 0);
+    assert_eq!(new_bond, 250);
+    assert_eq!(f.c().dispute_bond(), 250);
+
+    f.c().set_max_active_disputes(&2);
+    let data = event_data(&f.env, "dispute_limit_updated");
+    let old_limit: u32 = field(&f.env, &data, "old_limit");
+    let new_limit: u32 = field(&f.env, &data, "new_limit");
+    assert_eq!(old_limit, 5);
+    assert_eq!(new_limit, 2);
+    assert_eq!(f.c().max_active_disputes(), 2);
+
+    f.c().set_max_active_disputes(&0);
+    assert_eq!(f.c().max_active_disputes(), 0);
+
+    let res = f.c().try_set_dispute_bond(&-1);
+    assert!(matches!(res, Err(Ok(EscrowError::InvalidDisputeBond))));
+    assert_eq!(f.c().dispute_bond(), 250);
+}
+
+#[test]
+fn open_dispute_escrows_bond_and_resolve_refunds_it() {
+    let f = fixture();
+    let admin = f.admin.clone();
+    let dispute = Address::generate(&f.env);
+    init_escrow(&f, &admin, &dispute);
+    f.c().set_dispute_bond(&250);
+
+    let id = f.funded(&[1_000]);
+    let start_client = f.balance(&f.client);
+    f.c().open_dispute(&id, &f.client);
+    let data = event_data(&f.env, "dispute_opened");
+    let initiator: Address = field(&f.env, &data, "initiator");
+    let bond_amount: i128 = field(&f.env, &data, "bond_amount");
+    assert_eq!(initiator, f.client);
+    assert_eq!(bond_amount, 250);
+
+    // The bond moved into escrow alongside the frozen milestone funds.
+    assert_eq!(f.balance(&f.client), start_client - 250);
+    assert_eq!(f.balance(&f.escrow), 1_250);
+    assert_eq!(f.c().get_dispute_bond(&id), 250);
+    assert_eq!(f.c().active_dispute_count(&f.client), 1);
+
+    f.c().resolve(&id, &400, &600);
+    let data = event_data(&f.env, "dispute_bond_refunded");
+    let refund_initiator: Address = field(&f.env, &data, "initiator");
+    let refund_amount: i128 = field(&f.env, &data, "amount");
+    assert_eq!(refund_initiator, f.client);
+    assert_eq!(refund_amount, 250);
+
+    assert_eq!(f.balance(&f.client), start_client + 400);
+    assert_eq!(f.balance(&f.freelancer), 600);
+    assert_eq!(f.balance(&f.escrow), 0, "shares plus bond drained");
+    assert_eq!(f.c().get(&id).status, EscrowStatus::Completed);
+    assert_eq!(f.c().get_dispute_bond(&id), 0);
+    assert_eq!(f.c().active_dispute_count(&f.client), 0);
+}
+
+#[test]
+fn open_dispute_rejects_insufficient_bond_without_changing_state() {
+    let f = fixture();
+    let admin = f.admin.clone();
+    let dispute = Address::generate(&f.env);
+    init_escrow(&f, &admin, &dispute);
+    f.c().set_dispute_bond(&20_000);
+
+    let id = f.funded(&[1_000]);
+    let res = f.c().try_open_dispute(&id, &f.client);
+    assert!(matches!(res, Err(Ok(EscrowError::InsufficientDisputeBond))));
+    assert_eq!(f.c().get(&id).status, EscrowStatus::Active);
+    assert_eq!(f.c().active_dispute_count(&f.client), 0);
+    assert_eq!(f.c().get_dispute_bond(&id), 0);
+    assert_eq!(f.balance(&f.escrow), 1_000);
+}
+
+#[test]
+fn active_dispute_limit_blocks_open_and_releases_on_resolution() {
+    let f = fixture();
+    let admin = f.admin.clone();
+    let dispute = Address::generate(&f.env);
+    init_escrow(&f, &admin, &dispute);
+    f.c().set_dispute_bond(&0);
+    f.c().set_max_active_disputes(&2);
+
+    let a = f.funded(&[1_000]);
+    let b = f.funded(&[1_000]);
+    let c = f.funded(&[1_000]);
+
+    f.c().open_dispute(&a, &f.client);
+    f.c().open_dispute(&b, &f.client);
+    assert_eq!(f.c().active_dispute_count(&f.client), 2);
+
+    let res = f.c().try_open_dispute(&c, &f.client);
+    assert!(matches!(res, Err(Ok(EscrowError::DisputeLimitReached))));
+    assert_eq!(f.c().get(&c).status, EscrowStatus::Active);
+
+    f.c().resolve(&a, &1_000, &0);
+    assert_eq!(f.c().active_dispute_count(&f.client), 1);
+    f.c().open_dispute(&c, &f.client);
+    assert_eq!(f.c().active_dispute_count(&f.client), 2);
+
+    // Zero disables the limit entirely.
+    f.c().set_max_active_disputes(&0);
+    let d = f.funded(&[1_000]);
+    f.c().open_dispute(&d, &f.client);
+    assert_eq!(f.c().active_dispute_count(&f.client), 3);
+}
+
+#[test]
+fn timeout_refunds_bond_to_initiator_and_releases_active_count() {
+    let f = fixture();
+    let admin = f.admin.clone();
+    let dispute = Address::generate(&f.env);
+    init_escrow(&f, &admin, &dispute);
+    f.c().set_dispute_bond(&200);
+    StellarAssetClient::new(&f.env, &f.token).mint(&f.freelancer, &200);
+
+    let id = f.funded(&[1_000]);
+    let client_start = f.balance(&f.client);
+    let freelancer_start = f.balance(&f.freelancer);
+    f.c().open_dispute(&id, &f.freelancer);
+    assert_eq!(f.balance(&f.freelancer), freelancer_start - 200);
+    assert_eq!(f.c().active_dispute_count(&f.freelancer), 1);
+
+    let deadline = f.c().dispute_deadline(&id);
+    let res = f.c().try_reclaim_after_dispute_timeout(&id);
+    assert!(matches!(
+        res,
+        Err(Ok(EscrowError::DisputeTimeoutNotReached))
+    ));
+    f.env.ledger().set_timestamp(deadline + 1);
+    f.c().reclaim_after_dispute_timeout(&id);
+    let data = event_data(&f.env, "dispute_bond_refunded");
+    let initiator: Address = field(&f.env, &data, "initiator");
+    assert_eq!(initiator, f.freelancer);
+
+    assert_eq!(f.balance(&f.client), client_start + 1_000);
+    assert_eq!(f.balance(&f.freelancer), freelancer_start);
+    assert_eq!(f.balance(&f.escrow), 0, "refund plus bond drained");
+    assert_eq!(f.c().active_dispute_count(&f.freelancer), 0);
+    assert_eq!(f.c().get_dispute_bond(&id), 0);
+}
+
+#[test]
+fn forfeited_bond_is_distributed_once_and_not_refunded_on_resolve() {
+    let f = fixture();
+    let admin = f.admin.clone();
+    let dispute = Address::generate(&f.env);
+    init_escrow(&f, &admin, &dispute);
+    f.c().set_dispute_bond(&250);
+
+    let id = f.funded(&[1_000]);
+    let client_start = f.balance(&f.client);
+    let recipient = Address::generate(&f.env);
+    f.c().open_dispute(&id, &f.client);
+
+    // Only the configured dispute contract can resolve, but the bond can be
+    // forfeited by the admin while the escrow is Disputed.
+    f.c().forfeit_dispute_bond(&id, &recipient);
+    let data = event_data(&f.env, "dispute_bond_forfeited");
+    let forwarded: Address = field(&f.env, &data, "recipient");
+    let amount: i128 = field(&f.env, &data, "amount");
+    assert_eq!(forwarded, recipient);
+    assert_eq!(amount, 250);
+    assert_eq!(f.balance(&recipient), 250);
+    assert_eq!(f.c().get_dispute_bond(&id), 0);
+
+    let again = f.c().try_forfeit_dispute_bond(&id, &recipient);
+    assert!(matches!(again, Err(Ok(EscrowError::NoDisputeBond))));
+
+    f.c().resolve(&id, &500, &500);
+    assert_eq!(f.balance(&f.client), client_start - 250 + 500);
+    assert_eq!(f.balance(&f.freelancer), 500);
+    assert_eq!(f.balance(&recipient), 250);
+    assert_eq!(f.balance(&f.escrow), 0, "no bond left to pay twice");
+    assert_eq!(f.c().active_dispute_count(&f.client), 0);
+    assert!(!event_exists(&f.env, "dispute_bond_refunded"));
+}
+
+#[test]
+fn forfeit_requires_disputed_escrow_and_bond() {
+    let f = fixture();
+    let admin = f.admin.clone();
+    let dispute = Address::generate(&f.env);
+    init_escrow(&f, &admin, &dispute);
+    let recipient = Address::generate(&f.env);
+
+    let active = f.funded(&[1_000]);
+    let res = f.c().try_forfeit_dispute_bond(&active, &recipient);
+    assert!(matches!(res, Err(Ok(EscrowError::InvalidStatus))));
+
+    // A disputed escrow opened with no bond has nothing to forfeit.
+    f.c().open_dispute(&active, &f.client);
+    let res = f.c().try_forfeit_dispute_bond(&active, &recipient);
+    assert!(matches!(res, Err(Ok(EscrowError::NoDisputeBond))));
+    assert_eq!(f.balance(&recipient), 0);
+}
+
+#[test]
+fn dispute_bond_views_require_init() {
+    let f = fixture();
+    let res = f.c().try_dispute_bond();
+    assert!(matches!(res, Err(Ok(EscrowError::NotInitialized))));
+    let res = f.c().try_max_active_disputes();
+    assert!(matches!(res, Err(Ok(EscrowError::NotInitialized))));
+    let res = f.c().try_active_dispute_count(&f.client);
+    assert!(matches!(res, Err(Ok(EscrowError::NotInitialized))));
 }
 
 // ---------------------------------------------------------------------------
@@ -1957,4 +2757,699 @@ fn profile_escrow_milestones_20() {
         mem < 40_000_000,
         "20 milestone release Memory exceeded protocol limit"
     );
+}
+
+// ---------------------------------------------------------------------------
+// lifecycle conservation property tests
+// ---------------------------------------------------------------------------
+
+mod lifecycle_properties {
+    use super::*;
+    use crate::EscrowData;
+    use proptest::prelude::*;
+    use std::vec;
+
+    fn prop_milestones(env: &Env, amounts: &[i128], deadlines: &[u64]) -> Vec<Milestone> {
+        let mut v = Vec::new(env);
+        for (amount, deadline) in amounts.iter().zip(deadlines.iter()) {
+            v.push_back(Milestone {
+                amount: *amount,
+                released: false,
+                released_amount: 0,
+                deadline: *deadline,
+            });
+        }
+        v
+    }
+
+    fn remaining_of(data: &EscrowData) -> i128 {
+        let mut remaining = 0i128;
+        for m in data.milestones.iter() {
+            remaining += m.amount - m.released_amount;
+        }
+        remaining
+    }
+
+    fn is_terminal(status: &EscrowStatus) -> bool {
+        matches!(status, EscrowStatus::Completed | EscrowStatus::Refunded)
+    }
+
+    fn legal_transition(from: &EscrowStatus, to: &EscrowStatus) -> bool {
+        matches!(
+            (from, to),
+            (EscrowStatus::Active, EscrowStatus::Active)
+                | (EscrowStatus::Active, EscrowStatus::Completed)
+                | (EscrowStatus::Active, EscrowStatus::Disputed)
+                | (EscrowStatus::Active, EscrowStatus::Refunded)
+                | (EscrowStatus::Disputed, EscrowStatus::Disputed)
+                | (EscrowStatus::Disputed, EscrowStatus::Completed)
+                | (EscrowStatus::Disputed, EscrowStatus::Refunded)
+                | (EscrowStatus::Completed, EscrowStatus::Completed)
+                | (EscrowStatus::Refunded, EscrowStatus::Refunded)
+        )
+    }
+
+    /// Run one contract attempt, snapshotting state and balances before and after.
+    ///
+    /// Successes assert a legal status transition and all invariants. Failures
+    /// assert the call had no observable state or balance effect. `expect_err`
+    /// marks deliberately invalid operations, which must always fail.
+    macro_rules! attempt {
+        ($h:expr, $expect_err:expr, $call:expr) => {{
+            let before = $h.snapshot();
+            let before_status = before.0.status.clone();
+            let res = $call;
+            match res {
+                Ok(Ok(_)) => {
+                    assert!(
+                        !$expect_err,
+                        "operation was expected to fail: {}",
+                        stringify!($call)
+                    );
+                    let after = $h.snapshot();
+                    assert!(
+                        legal_transition(&before_status, &after.0.status),
+                        "illegal status transition {:?} -> {:?}",
+                        before_status,
+                        after.0.status
+                    );
+                    $h.assert_invariants();
+                    true
+                }
+                Err(_) => {
+                    let after = $h.snapshot();
+                    assert_eq!(
+                        after,
+                        before,
+                        "failed operation changed state: {}",
+                        stringify!($call)
+                    );
+                    $h.assert_invariants();
+                    false
+                }
+                Ok(Err(_)) => panic!("unexpected conversion error: {}", stringify!($call)),
+            }
+        }};
+    }
+
+    struct PropHarness {
+        env: Env,
+        escrow: Address,
+        client: Address,
+        freelancer: Address,
+        stranger: Address,
+        token: Address,
+        id: u64,
+        funded: i128,
+        initial_client: i128,
+    }
+
+    impl PropHarness {
+        fn new(amounts: &[i128], deadlines: &[u64]) -> Self {
+            let env = Env::default();
+            env.mock_all_auths();
+            env.ledger().set_timestamp(1_000);
+
+            let client = Address::generate(&env);
+            let freelancer = Address::generate(&env);
+            let stranger = Address::generate(&env);
+            let admin = Address::generate(&env);
+            let token = deploy_token(&env, &Address::generate(&env));
+            let funded: i128 = amounts.iter().sum();
+            // Leave a buffer so the client's balance can still be distinguished
+            // from refunds and funding outflows.
+            let initial_client = funded + 100_000;
+            StellarAssetClient::new(&env, &token).mint(&client, &initial_client);
+
+            let escrow = env.register(EscrowContract, (&admin,));
+            let c = EscrowContractClient::new(&env, &escrow);
+            c.init(&admin, &Address::generate(&env));
+            let id = c.create(
+                &client,
+                &freelancer,
+                &token,
+                &prop_milestones(&env, amounts, deadlines),
+                &10_000,
+            );
+            c.fund(&id);
+
+            Self {
+                env,
+                escrow,
+                client,
+                freelancer,
+                stranger,
+                token,
+                id,
+                funded,
+                initial_client,
+            }
+        }
+
+        fn c(&self) -> EscrowContractClient<'_> {
+            EscrowContractClient::new(&self.env, &self.escrow)
+        }
+
+        fn balance(&self, addr: &Address) -> i128 {
+            TokenClient::new(&self.env, &self.token).balance(addr)
+        }
+
+        fn snapshot(&self) -> (EscrowData, i128, i128, i128) {
+            (
+                self.c().get(&self.id),
+                self.balance(&self.client),
+                self.balance(&self.freelancer),
+                self.balance(&self.escrow),
+            )
+        }
+
+        /// Accounting invariants asserted after every operation:
+        /// - token conservation across client, freelancer and escrow;
+        /// - client refunds + freelancer payouts + escrow balance == funded;
+        /// - escrow balance == sum of unreleased milestone amounts;
+        /// - milestone flags/amounts are consistent and terminal states drained.
+        fn assert_invariants(&self) {
+            let data = self.c().get(&self.id);
+            assert_eq!(data.total_amount, self.funded);
+            let client_balance = self.balance(&self.client);
+            let freelancer_balance = self.balance(&self.freelancer);
+            let escrow_balance = self.balance(&self.escrow);
+
+            assert_eq!(
+                client_balance + freelancer_balance + escrow_balance,
+                self.initial_client,
+                "token balances must be conserved"
+            );
+
+            let client_refund = client_balance - (self.initial_client - self.funded);
+            assert!(client_refund >= 0, "client refund cannot be negative");
+            assert!(freelancer_balance >= 0);
+            assert_eq!(
+                freelancer_balance + client_refund + escrow_balance,
+                self.funded,
+                "payouts + refunds + remaining must equal funded amount"
+            );
+
+            let mut unreleased = 0i128;
+            let mut all_settled = true;
+            for m in data.milestones.iter() {
+                assert!(m.amount > 0);
+                assert!(m.released_amount >= 0);
+                assert!(m.released_amount <= m.amount);
+                assert_eq!(
+                    m.released,
+                    m.released_amount == m.amount,
+                    "milestone released flag must match settled amount"
+                );
+                unreleased += m.amount - m.released_amount;
+                if !m.released {
+                    all_settled = false;
+                }
+            }
+            assert_eq!(
+                escrow_balance, unreleased,
+                "escrow balance must equal unreleased milestone liabilities"
+            );
+
+            match data.status {
+                EscrowStatus::Active | EscrowStatus::Disputed => {
+                    assert!(!is_terminal(&data.status));
+                }
+                EscrowStatus::Completed | EscrowStatus::Refunded => {
+                    assert!(all_settled, "terminal escrow must settle every milestone");
+                    assert_eq!(escrow_balance, 0, "terminal escrow must hold no funds");
+                }
+                other => panic!("unexpected post-fund status: {other:?}"),
+            }
+        }
+
+        fn assert_terminal_irreversible(&self) {
+            assert!(is_terminal(&self.c().get(&self.id).status));
+            // Every settlement/mutation attempt after a terminal state must
+            // fail and leave the state and token balances untouched.
+            assert!(!attempt!(
+                self,
+                true,
+                self.c().try_release_milestone(&self.id, &0)
+            ));
+            assert!(!attempt!(
+                self,
+                true,
+                self.c().try_release_partial(&self.id, &0, &1)
+            ));
+            assert!(!attempt!(
+                self,
+                true,
+                self.c().try_reclaim_milestone(&self.id, &0)
+            ));
+            assert!(!attempt!(
+                self,
+                true,
+                self.c().try_reclaim_expired(&self.id)
+            ));
+            assert!(!attempt!(
+                self,
+                true,
+                self.c().try_open_dispute(&self.id, &self.client)
+            ));
+            assert!(!attempt!(
+                self,
+                true,
+                self.c().try_reclaim_after_dispute_timeout(&self.id)
+            ));
+            assert!(!attempt!(
+                self,
+                true,
+                self.c().try_resolve(&self.id, &0, &0)
+            ));
+            assert!(!attempt!(self, true, self.c().try_fund(&self.id)));
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum Op {
+        ReleaseMilestone(u32),
+        ReleasePartial { index: u32, bps: u16 },
+        ReclaimMilestone(u32),
+        ExpireMilestones,
+        ExpireEscrow,
+        OpenDispute { by_freelancer: bool },
+        ResolveSplit { client_bps: u16 },
+        ReclaimAfterDisputeTimeout,
+        ReclaimExpired,
+        InvalidFundAgain,
+        InvalidReleaseIndex,
+        InvalidPartialZero,
+        InvalidPartialTooLarge,
+        InvalidResolveWrongShares,
+        InvalidOpenDisputeByStranger,
+        InvalidTimeoutReclaimEarly,
+    }
+
+    fn op_strategy() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            3 => (0u32..8).prop_map(Op::ReleaseMilestone),
+            3 => (0u32..8, 1u16..=10_000)
+                .prop_map(|(index, bps)| Op::ReleasePartial { index, bps }),
+            2 => (0u32..8).prop_map(Op::ReclaimMilestone),
+            1 => Just(Op::ExpireMilestones),
+            1 => Just(Op::ExpireEscrow),
+            2 => any::<bool>().prop_map(|by_freelancer| Op::OpenDispute { by_freelancer }),
+            2 => (0u16..=10_000).prop_map(|client_bps| Op::ResolveSplit { client_bps }),
+            2 => Just(Op::ReclaimAfterDisputeTimeout),
+            1 => Just(Op::ReclaimExpired),
+            1 => Just(Op::InvalidFundAgain),
+            1 => Just(Op::InvalidReleaseIndex),
+            1 => Just(Op::InvalidPartialZero),
+            1 => Just(Op::InvalidPartialTooLarge),
+            1 => Just(Op::InvalidResolveWrongShares),
+            1 => Just(Op::InvalidOpenDisputeByStranger),
+            1 => Just(Op::InvalidTimeoutReclaimEarly),
+        ]
+    }
+
+    fn milestones_strategy() -> impl Strategy<Value = (std::vec::Vec<i128>, std::vec::Vec<u64>)> {
+        (1usize..=4).prop_flat_map(|n| {
+            (
+                prop::collection::vec(1i128..=1_000, n..=n),
+                prop::collection::vec(any::<bool>(), n..=n),
+            )
+                .prop_map(|(amounts, deadline_flags)| {
+                    let deadlines = deadline_flags
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, flag)| if i == 0 || flag { 2_000u64 } else { 0u64 })
+                        .collect();
+                    (amounts, deadlines)
+                })
+        })
+    }
+
+    fn apply_op(h: &PropHarness, op: &Op) {
+        match op {
+            Op::ReleaseMilestone(index) => {
+                let len = h.c().get(&h.id).milestones.len();
+                let i = index % len;
+                attempt!(h, false, h.c().try_release_milestone(&h.id, &i));
+            }
+            Op::ReleasePartial { index, bps } => {
+                let data = h.c().get(&h.id);
+                let len = data.milestones.len();
+                let i = index % len;
+                let m = data.milestones.get(i).unwrap();
+                let remaining = m.amount - m.released_amount;
+                let max_amount = if remaining > 0 { remaining } else { 1 };
+                let amount = ((max_amount * (*bps as i128)) / 10_000)
+                    .max(1)
+                    .min(max_amount);
+                attempt!(h, false, h.c().try_release_partial(&h.id, &i, &amount));
+            }
+            Op::ReclaimMilestone(index) => {
+                let len = h.c().get(&h.id).milestones.len();
+                let i = index % len;
+                attempt!(h, false, h.c().try_reclaim_milestone(&h.id, &i));
+            }
+            Op::ExpireMilestones => {
+                let now = h.env.ledger().timestamp();
+                h.env.ledger().set_timestamp(now.max(2_001));
+                h.assert_invariants();
+            }
+            Op::ExpireEscrow => {
+                let now = h.env.ledger().timestamp();
+                h.env.ledger().set_timestamp(now.max(10_001));
+                h.assert_invariants();
+            }
+            Op::OpenDispute { by_freelancer } => {
+                let initiator = if *by_freelancer {
+                    h.freelancer.clone()
+                } else {
+                    h.client.clone()
+                };
+                attempt!(h, false, h.c().try_open_dispute(&h.id, &initiator));
+            }
+            Op::ResolveSplit { client_bps } => {
+                let data = h.c().get(&h.id);
+                let remaining = remaining_of(&data);
+                let client_share = (remaining * (*client_bps as i128)) / 10_000;
+                let freelancer_share = remaining - client_share;
+                attempt!(
+                    h,
+                    false,
+                    h.c().try_resolve(&h.id, &client_share, &freelancer_share)
+                );
+            }
+            Op::ReclaimAfterDisputeTimeout => {
+                let data = h.c().get(&h.id);
+                if data.status == EscrowStatus::Disputed {
+                    let deadline = h.c().dispute_deadline(&h.id);
+                    let now = h.env.ledger().timestamp();
+                    h.env.ledger().set_timestamp(now.max(deadline + 1));
+                }
+                attempt!(h, false, h.c().try_reclaim_after_dispute_timeout(&h.id));
+            }
+            Op::ReclaimExpired => {
+                let data = h.c().get(&h.id);
+                if data.status == EscrowStatus::Active {
+                    let now = h.env.ledger().timestamp();
+                    h.env.ledger().set_timestamp(now.max(data.expiry + 1));
+                }
+                attempt!(h, false, h.c().try_reclaim_expired(&h.id));
+            }
+            Op::InvalidFundAgain => {
+                attempt!(h, true, h.c().try_fund(&h.id));
+            }
+            Op::InvalidReleaseIndex => {
+                let len = h.c().get(&h.id).milestones.len();
+                attempt!(h, true, h.c().try_release_milestone(&h.id, &len));
+            }
+            Op::InvalidPartialZero => {
+                attempt!(h, true, h.c().try_release_partial(&h.id, &0, &0));
+            }
+            Op::InvalidPartialTooLarge => {
+                let data = h.c().get(&h.id);
+                let m = data.milestones.get(0).unwrap();
+                let too_much = m.amount - m.released_amount + 1;
+                attempt!(h, true, h.c().try_release_partial(&h.id, &0, &too_much));
+            }
+            Op::InvalidResolveWrongShares => {
+                let data = h.c().get(&h.id);
+                let remaining = remaining_of(&data);
+                attempt!(h, true, h.c().try_resolve(&h.id, &(remaining + 1), &0));
+            }
+            Op::InvalidOpenDisputeByStranger => {
+                attempt!(h, true, h.c().try_open_dispute(&h.id, &h.stranger));
+            }
+            Op::InvalidTimeoutReclaimEarly => {
+                let data = h.c().get(&h.id);
+                if data.status == EscrowStatus::Disputed {
+                    let deadline = h.c().dispute_deadline(&h.id);
+                    if h.env.ledger().timestamp() > deadline {
+                        h.env.ledger().set_timestamp(deadline);
+                    }
+                }
+                attempt!(h, true, h.c().try_reclaim_after_dispute_timeout(&h.id));
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn random_operation_sequences_preserve_conservation_and_terminal_irreversibility(
+            (amounts, deadlines) in milestones_strategy(),
+            ops in prop::collection::vec(op_strategy(), 1..=14),
+        ) {
+            let h = PropHarness::new(&amounts, &deadlines);
+            h.assert_invariants();
+            for op in ops.iter() {
+                apply_op(&h, op);
+                h.assert_invariants();
+                if is_terminal(&h.c().get(&h.id).status) {
+                    h.assert_terminal_irreversible();
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum LifecycleMode {
+        CompleteByRelease,
+        RefundByExpiry,
+        RefundByMilestoneReclaim,
+        RefundByDisputeTimeout,
+        CompleteByDisputeResolve,
+    }
+
+    fn mode_strategy() -> impl Strategy<Value = LifecycleMode> {
+        prop_oneof![
+            Just(LifecycleMode::CompleteByRelease),
+            Just(LifecycleMode::RefundByExpiry),
+            Just(LifecycleMode::RefundByMilestoneReclaim),
+            Just(LifecycleMode::RefundByDisputeTimeout),
+            Just(LifecycleMode::CompleteByDisputeResolve),
+        ]
+    }
+
+    fn scenario_strategy() -> impl Strategy<
+        Value = (
+            std::vec::Vec<i128>,
+            std::vec::Vec<u8>,
+            std::vec::Vec<u16>,
+            u16,
+            LifecycleMode,
+        ),
+    > {
+        (1usize..=4).prop_flat_map(|n| {
+            (
+                prop::collection::vec(1i128..=1_000, n..=n),
+                prop::collection::vec(0u8..=2, n..=n),
+                prop::collection::vec(1u16..=9_999, n..=n),
+                0u16..=10_000,
+                mode_strategy(),
+            )
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn random_lifecycle_settlement_paths_conserve_funds(
+            (amounts, patterns, bps, split_bps, mode) in scenario_strategy(),
+        ) {
+            // Every milestone gets a real deadline so the per-milestone reclaim
+            // path is always available when selected.
+            let deadlines = std::vec![2_000u64; amounts.len()];
+            let h = PropHarness::new(&amounts, &deadlines);
+            h.assert_invariants();
+
+            let n = amounts.len();
+            // Random pre-settlement releases. The last milestone is always left
+            // untouched so every mode starts from Active with funds remaining.
+            for i in 0..n {
+                let idx = i as u32;
+                let pattern = if i + 1 == n { 0 } else { patterns[i] };
+                match pattern {
+                    1 => {
+                        let data = h.c().get(&h.id);
+                        let m = data.milestones.get(idx).unwrap();
+                        let partial = (((m.amount * bps[i] as i128) / 10_000).max(1))
+                            .min(m.amount);
+                        proptest::prop_assert!(attempt!(
+                            h,
+                            false,
+                            h.c().try_release_partial(&h.id, &idx, &partial)
+                        ));
+                    }
+                    2 => {
+                        proptest::prop_assert!(attempt!(
+                            h,
+                            false,
+                            h.c().try_release_milestone(&h.id, &idx)
+                        ));
+                    }
+                    _ => {}
+                }
+                h.assert_invariants();
+            }
+
+            match mode {
+                LifecycleMode::CompleteByRelease => {
+                    for idx in 0..n as u32 {
+                        let data = h.c().get(&h.id);
+                        let m = data.milestones.get(idx).unwrap();
+                        if m.released {
+                            continue;
+                        }
+                        let remaining = m.amount - m.released_amount;
+                        if remaining > 1 {
+                            let partial = (remaining / 2).max(1);
+                            proptest::prop_assert!(attempt!(
+                                h,
+                                false,
+                                h.c().try_release_partial(&h.id, &idx, &partial)
+                            ));
+                        }
+                        proptest::prop_assert!(attempt!(
+                            h,
+                            false,
+                            h.c().try_release_milestone(&h.id, &idx)
+                        ));
+                    }
+                    proptest::prop_assert_eq!(
+                        h.c().get(&h.id).status,
+                        EscrowStatus::Completed
+                    );
+                }
+                LifecycleMode::RefundByExpiry => {
+                    let expiry = h.c().get(&h.id).expiry;
+                    h.env.ledger().set_timestamp(expiry + 1);
+                    proptest::prop_assert!(attempt!(
+                        h,
+                        false,
+                        h.c().try_reclaim_expired(&h.id)
+                    ));
+                    proptest::prop_assert_eq!(
+                        h.c().get(&h.id).status,
+                        EscrowStatus::Refunded
+                    );
+                }
+                LifecycleMode::RefundByMilestoneReclaim => {
+                    h.env.ledger().set_timestamp(2_001);
+                    let data = h.c().get(&h.id);
+                    for idx in 0..n as u32 {
+                        if !data.milestones.get(idx).unwrap().released {
+                            proptest::prop_assert!(attempt!(
+                                h,
+                                false,
+                                h.c().try_reclaim_milestone(&h.id, &idx)
+                            ));
+                        }
+                    }
+                    proptest::prop_assert_eq!(
+                        h.c().get(&h.id).status,
+                        EscrowStatus::Refunded
+                    );
+                }
+                LifecycleMode::RefundByDisputeTimeout
+                | LifecycleMode::CompleteByDisputeResolve => {
+                    let initiator = if split_bps % 2 == 0 {
+                        h.client.clone()
+                    } else {
+                        h.freelancer.clone()
+                    };
+                    proptest::prop_assert!(attempt!(
+                        h,
+                        false,
+                        h.c().try_open_dispute(&h.id, &initiator)
+                    ));
+                    proptest::prop_assert_eq!(
+                        h.c().get(&h.id).status,
+                        EscrowStatus::Disputed
+                    );
+
+                    // While funds are frozen, every non-dispute mutation must
+                    // fail and roll back cleanly.
+                    proptest::prop_assert!(!attempt!(
+                        h,
+                        true,
+                        h.c().try_release_milestone(&h.id, &0)
+                    ));
+                    proptest::prop_assert!(!attempt!(
+                        h,
+                        true,
+                        h.c().try_release_partial(&h.id, &0, &1)
+                    ));
+                    proptest::prop_assert!(!attempt!(
+                        h,
+                        true,
+                        h.c().try_reclaim_milestone(&h.id, &0)
+                    ));
+                    proptest::prop_assert!(!attempt!(
+                        h,
+                        true,
+                        h.c().try_reclaim_expired(&h.id)
+                    ));
+                    proptest::prop_assert!(!attempt!(
+                        h,
+                        true,
+                        h.c().try_reclaim_after_dispute_timeout(&h.id)
+                    ));
+                    proptest::prop_assert!(!attempt!(
+                        h,
+                        true,
+                        h.c().try_open_dispute(&h.id, &h.client)
+                    ));
+                    let data = h.c().get(&h.id);
+                    let remaining = remaining_of(&data);
+                    proptest::prop_assert!(!attempt!(
+                        h,
+                        true,
+                        h.c().try_resolve(&h.id, &(remaining + 1), &0)
+                    ));
+
+                    match mode {
+                        LifecycleMode::RefundByDisputeTimeout => {
+                            let deadline = h.c().dispute_deadline(&h.id);
+                            h.env.ledger().set_timestamp(deadline + 1);
+                            proptest::prop_assert!(attempt!(
+                                h,
+                                false,
+                                h.c().try_reclaim_after_dispute_timeout(&h.id)
+                            ));
+                            proptest::prop_assert_eq!(
+                                h.c().get(&h.id).status,
+                                EscrowStatus::Refunded
+                            );
+                        }
+                        LifecycleMode::CompleteByDisputeResolve => {
+                            let data = h.c().get(&h.id);
+                            let remaining = remaining_of(&data);
+                            let client_share =
+                                (remaining * split_bps as i128) / 10_000;
+                            let freelancer_share = remaining - client_share;
+                            proptest::prop_assert!(attempt!(
+                                h,
+                                false,
+                                h.c().try_resolve(
+                                    &h.id,
+                                    &client_share,
+                                    &freelancer_share
+                                )
+                            ));
+                            proptest::prop_assert_eq!(
+                                h.c().get(&h.id).status,
+                                EscrowStatus::Completed
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+
+            h.assert_invariants();
+            h.assert_terminal_irreversible();
+        }
+    }
 }

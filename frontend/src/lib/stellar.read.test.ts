@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Account, nativeToScVal } from "@stellar/stellar-sdk";
-import type { SorobanRpc, Transaction } from "@stellar/stellar-sdk";
+import type { rpc as SorobanRpc, Transaction } from "@stellar/stellar-sdk";
 
 // The built-in path is the one that must work with no configuration, so make
 // sure a developer's local .env (Vitest loads it into import.meta.env) cannot

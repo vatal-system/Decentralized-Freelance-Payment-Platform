@@ -15,11 +15,15 @@ with a configurable timelock escape hatch if they never do.
 
 ```
 1. Either party calls  escrow.open_dispute(escrow_id, initiator)
+     → checks the initiator's active-dispute limit and, if configured,
+       transfers the refundable dispute bond into escrow
      → escrow status: Active → Disputed
      → records a dispute deadline (now + configured timeout; default 7 days)
 
 2. Either party calls  dispute.raise(escrow_id, escrow_contract, raised_by, reason)
      → verifies via escrow that the escrow is Disputed and raised_by is a party
+     → reason: 1 to 1000 bytes and not only whitespace, else InvalidReason
+       (the API also requires at least 10 characters)
 
 3. At least `threshold` panel members call
        dispute.approve(dispute_id, arbitrator, client_share, freelancer_share)
@@ -36,7 +40,12 @@ with a configurable timelock escape hatch if they never do.
 
 5. The client calls   escrow.reclaim_after_dispute_timeout(escrow_id)
      → only after the dispute deadline, only while Disputed
-     → refunds the unreleased funds; escrow status: Disputed → Refunded
+     → refunds the unreleased funds and returns the refundable dispute bond
+     → escrow status: Disputed → Refunded
+
+   If the panel finds the dispute frivolous, the admin can call
+   escrow.forfeit_dispute_bond(escrow_id, recipient) while the escrow is
+   Disputed: the bond is paid to `recipient` instead of being returned.
 ```
 
 ### On-chain dispute status
@@ -51,7 +60,9 @@ with a configurable timelock escape hatch if they never do.
 
 `approve` and `arbitrate` accept a dispute in either `Raised` or `UnderReview`;
 once `Resolved`, both return `InvalidStatus`. A rejected approval (non-panelist,
-negative share, paused) does not change the status.
+bad split, paused) does not change the status. `approve` returns `InvalidShares`
+for a negative share or a split that does not add up to the escrow's remaining
+balance, and `Overflow` if the sum does not fit.
 
 ## Why these choices
 
@@ -76,17 +87,56 @@ negative share, paused) does not change the status.
   admin's signature alone, so a member who lost their keys can still be replaced.
   `remove_arbitrator` refuses to shrink the panel below the threshold (lower it
   first). `dispute.set_threshold` changes only the threshold.
-  `escrow.set_dispute_timeout` changes the positive timeout for future disputes;
+  `escrow.set_dispute_timeout` changes the timeout (at most 365 days) for future disputes;
   already-open disputes keep their recorded deadlines.
 - **Timelock is a genuine escape hatch.** `reclaim_after_dispute_timeout` only
   fires after the deadline, only from `Disputed`, and moves the escrow to
-  `Refunded`. A late ruling then fails `escrow.resolve`'s status check, so funds
+  `Refunded`. `approve` and `arbitrate` then fail with `EscrowNotDisputed`, so
+  late votes are refused. A late ruling also fails `escrow.resolve`'s status check, so funds
   cannot be paid out twice.
+- **Panel reads fail closed.** Clients and the backend read `arbitrators()`,
+  `threshold()`, and `panel_version()` directly from the dispute contract. A
+  failed or malformed RPC response is surfaced as an error (HTTP `502` on
+  backend routes), never replaced with a fabricated empty panel, threshold of
+  `1`, or panel version `0`. The UI only renders vote/resolve actions after all
+  three reads succeed, and distinguishes a genuinely empty panel from a failed
+  read.
+- **Votes are auditable and panel-versioned.** The `Approved` event carries
+  `escrow_id`, `arbitrator`, `panel_version`, and the approved shares. The
+  indexer upserts each vote into `DisputeApproval`, uniquely keyed by
+  `(disputeId, panelVersion, arbitrator)`, together with event id, ledger,
+  transaction hash, and timestamp, so replaying or duplicating an event is
+  idempotent. `GET /api/disputes/:id/approvals` returns the persisted votes and
+  live panel configuration; votes from an older panel version are flagged
+  invalid after a rotation and are ignored by the UI's approval count.
 
 ## Off-chain record
 
 The backend indexer mirrors these events into `Job` and `Dispute` rows, and three
 properties of that mirror are deliberate:
+
+- **Approvals and configuration are auditable.** `approved` events are recorded
+  in `DisputeApproval` keyed by `(disputeId, panelVersion, arbitratorAddress)`,
+  matching the contract's proposal key, and `GET /api/disputes/:id` returns
+  `approvalProgress` for the current panel version. Admin configuration events
+  update `DisputeConfigState` and are appended to `ContractConfigEvent`; stale
+  historical approvals are retained as an audit trail rather than deleted when
+  the panel changes.
+- **Settlements preserve exact accounting.** `dispute_resolved` / `resolved`
+  shares are stored in base units, along with event provenance
+  (`resolutionLedger`, `resolutionTxHash`, `resolutionEventId`) and the amount
+  released before the ruling (`priorReleasedBaseUnits` and
+  `Milestone.preResolutionReleasedAmount`). Event application is idempotent via
+  durable processed-event claims and per-event release history, so replaying a
+  cursor range or dead letter cannot double-pay the mirror or duplicate
+  notifications. Receipts report exact released/outstanding totals.
+- **Drift is reconciled against the chain.** A periodic reconciliation job
+  (plus `POST /api/admin/indexer/reconcile`, `GET /api/admin/indexer/reconcile/status`,
+  and `npm run reconcile -- --dry-run`) compares escrow/dispute rows with
+  authoritative chain views, repairs safe drift with provenance audits, records
+  conservation violations without applying impossible state, and surfaces
+  freshness/mismatches through `/health` and Prometheus metrics. Run
+  `npm run reconcile -- --dry-run` to inspect drift before enabling repairs.
 
 - **Who runs the two transactions.** Steps 1 and 2 above are one user action:
   `useEscrow.openDispute` submits `escrow.open_dispute` and then
@@ -107,11 +157,49 @@ properties of that mirror are deliberate:
   upsert on it. A job can therefore be `DISPUTED` with a `Dispute` row whose
   `onChainId` is still `null`, and that is the intended state between the two
   transactions: the reason is recorded, the id is not yet known.
+- **Linking an id proves ownership (#514).** `/:id/sync` and `/reconcile` do not
+  trust a caller-supplied id. They read `dispute.get(id)` and
+  `dispute.dispute_for(escrow_contract, escrow_id)` from the dispute contract
+  before linking: the dispute must exist, point at this job's escrow and escrow
+  contract, have been raised by one of the job's parties, and map back to the
+  same id. The verified facts and timestamp are stored in
+  `verificationEvidence`/`onChainVerifiedAt`. Linking uses a compare-and-set on
+  `onChainId: null`, so two concurrent writers cannot attach conflicting ids and
+  only one sends the notification.
+- **No unrecoverable half-open dispute (#515).** `POST /api/disputes` is
+  idempotent per job: if the row already exists it returns it (and attaches a
+  `txHash` if supplied) without rebuilding `open_dispute` against an escrow that
+  is already `Disputed`. `POST /api/disputes/reconcile` recovers a dispute that
+  reached the chain but whose row is missing or unlinked: it resolves the id
+  through `dispute_for`, verifies ownership as above, and upserts a single row
+  keyed on the job. The frontend persists the pending open intent
+  (`pending_dispute_recovery`) across its `opened` → `raised` → `recorded`
+  stages and offers "Resume dispute setup" to finish the failed step without
+  calling `open_dispute` again; a `Disputed` job whose row has no confirmed
+  on-chain link also exposes a manual sync form.
 - **A PENDING dispute is not user-visible.** `GET /api/disputes/:id` and the
   `disputes[]` on `GET /api/jobs/:id` only return rows with `onChainId` set, so
   a transaction that was built but never signed leaves no dispute behind. The
   row (and its reason) survives for a retry, and the first writer of the id —
   `/:id/sync` or the indexer — moves it to `RAISED`.
+- **A resolution is persisted only after confirmation (#513).**
+  `POST /:id/resolve` validates panel membership, local and on-chain dispute
+  status, exact asset-decimal shares, and that `clientShare + freelancerShare`
+  equals the escrow's remaining balance (`sum(amount - released_amount)`). It
+  records a `PENDING` `DisputeResolutionAttempt` (requested split in both human
+  and base units) and builds `arbitrate`; it does **not** mutate the dispute.
+  Reusing the same pending intent is idempotent; a conflicting pending attempt
+  is refused for 15 minutes (then superseded as `FAILED`). After the arbitrator
+  submits the transaction, `POST /:id/resolve/confirm` verifies it through
+  Soroban RPC (`SUCCESS`, and an invocation of `dispute.arbitrate` on the
+  configured contract with the attempt's dispute id and base-unit shares) and
+  then atomically marks the attempt `CONFIRMED` and the dispute `RESOLVED` with
+  the shares, `resolvedTxHash`, `resolvedByAddress` and timestamps. Missing
+  transactions leave both records untouched; failed transactions mark the
+  attempt `FAILED`; mismatches mark it `REJECTED`; the same tx hash is
+  idempotent. The indexer's `resolved` handler writes the same settlement fields
+  (`resolvedTxHash`, shares from the event converted with the job asset's
+  decimals), and the `raised` handler records `raiseTxHash`.
 - **A refund is terminal and closes the dispute.** `refunded` is emitted by both
   `reclaim_expired` and `reclaim_after_dispute_timeout`. The indexer sets the job
   to `REFUNDED` and moves every still-open dispute for that escrow (`RAISED` or
@@ -144,14 +232,29 @@ POST /api/disputes/:id/raise ──────→  build dispute.raise (reason
 dispute.raise(escrow_id, escrow,                                     creates dispute #N
   raised_by, reason) ────────────────────────────────────────→      emits raised
   ← dispute id from simulation
-POST /api/disputes/:id/sync {onChainId} → set Dispute.onChainId  —
+POST /api/disputes/:id/sync {onChainId, txHash?}
+                                  →  verify dispute.get(id) and
+                                     dispute_for(escrow) → link & set
+                                     verification evidence + raiseTxHash
 
-                    …the panel then calls dispute.approve ×M, then arbitrate
+                    …the panel then calls dispute.approve ×M, then:
+POST /api/disputes/:id/resolve {split} → validate split/escrow balance,
+                                      create PENDING attempt → {xdr, attempt}
+dispute.arbitrate(...) ──────────────────────────────────────→  dispute → Resolved
+                                                                  escrow → Completed
+                                                                  emits resolved
+POST /api/disputes/:id/resolve/confirm {txHash}
+                                  →  verify tx via RPC → atomically
+                                     attempt=CONFIRMED, dispute=RESOLVED
+                                      (+ resolvedTxHash/resolvedByAddress)
 ```
 
 `POST /api/disputes/:id/resolve` refuses with `409` while `onChainId` is null,
 because `dispute.arbitrate` keys on the on-chain dispute id. That guard is the
-only reason `sync` exists.
+only reason `sync` (or `reconcile`) exists. If the `dispute.raise` transaction
+succeeded but the off-chain record failed to save, `POST /api/disputes/reconcile`
+(or the frontend's persisted retry) recovers the row from `dispute_for` instead
+of requiring the whole flow to be restarted.
 
 So `Dispute.status` has exactly two terminal values — `RESOLVED` and `REFUNDED`
 — and any query for "open disputes" should filter on `RAISED`/`UNDER_REVIEW`.
@@ -159,7 +262,7 @@ The `clientShare`/`freelancerShare` of a `REFUNDED` dispute are **not** a
 settlement split: a refund sends the entire remaining balance to the client, and
 the indexer does not invent a share split it was never told.
 
-## Evidence (issue #78)
+## Evidence (issue #78, hardened in #517)
 
 A dispute's `reason` is a short string written when it is raised. Before the
 panel rules, each party can also attach **evidence**: a free-text note, a file,
@@ -167,20 +270,41 @@ or both. Evidence is off-chain and never touches the contracts — arbitration
 still keys on the on-chain dispute id and the approved split.
 
 - **Who may write.** Only the job's client and freelancer, and only while the
-dispute is `RAISED`. `PENDING` is an intent that never reached the chain;
-`UNDER_REVIEW` means arbitration has started, and `RESOLVED`/`REFUNDED` are
-closed. Those states return `409` (or `404` for a `PENDING` dispute, which is
-not visible at all).
-- **Who may read.** The two parties and addresses in `ARBITRATOR_ADDRESSES`.
+  dispute is `RAISED`. `PENDING` is an intent that never reached the chain;
+  `UNDER_REVIEW` means arbitration has started, and `RESOLVED`/`REFUNDED` are
+  closed. Those states return `409` (or `404` for a `PENDING` dispute, which is
+  not visible at all).
+- **Immutability.** Evidence cannot be edited or deleted after submission. This
+  keeps the arbitration record append-only for both parties and the panel; a
+  party who needs to correct the record submits an additional note while the
+  dispute is still `RAISED`.
+- **Who may read.** The two parties and addresses in the configured panel.
   This is tighter than the dispute row itself (`GET /api/disputes/:id` is
   public): attachments can be private work product. An empty panel grants
   nobody, the same fail-closed rule as resolution.
-- **Shape.** `DisputeEvidence` rows carry `note`, `fileName`, `fileUrl`,
-  `fileSize`, `fileType` and the author. The attachment follows the milestone
-  deliverable pattern: an external `http(s)` URL or an inline `data:` URL from
-  the browser's FileReader, capped at **2 MiB** by both the request schema and
-  the form. That keeps attachments in the existing storage path; a deployment
-  with object storage can store the uploaded object's URL in `fileUrl` instead.
+- **Shape and attachment policy (#516).** `DisputeEvidence` rows carry `note`,
+  `fileName`, `fileUrl`, `fileSize`, `fileType` and the author. Attachments are
+  treated as untrusted input because the other party and the panel render them:
+  - the only allowed content types are **PDF, PNG, JPEG, WebP and plain text**,
+    capped at **2 MiB** by both the request schema and the form;
+  - inline `data:` URLs must be canonical base64 with an explicit allowlisted
+    MIME type, and the decoded bytes must match that type's magic bytes (PDF
+    `%PDF-`, PNG/JPEG/WebP signatures, or valid UTF-8 text without NULs). A
+    declared `fileType` or `fileSize` that disagrees with the attachment is
+    rejected;
+  - remote links must be `https:` URLs with no embedded credentials, the
+    default HTTPS port, and a public multi-label hostname (no localhost, IP
+    literals, private/internal suffixes or single-label names). The API never
+    fetches remote URLs, but it enforces this policy so a future fetch feature
+    cannot be pointed at an internal service;
+  - a supplied `fileUrl` with neither `fileName` nor a matching pair, unsafe
+    file names (path separators, control characters, `.`/`..`), or any
+    disallowed attachment is rejected with `400` before a row is written;
+  - the route stores the normalized MIME type (derived from the data URL when
+    the client omits `fileType`). The frontend mirrors the same checks before
+    upload and refuses to render unsafe attachments as links: inline data URLs
+    render as downloads without `target`, remote links render with
+    `noopener noreferrer`, and anything else is shown as plain unavailable text.
 - **Ordering.** Reads are oldest-first so the panel sees the exchange in the
   order it happened.
 
@@ -188,13 +312,15 @@ not visible at all).
 
 | Route | Who | What it does |
 |-------|-----|--------------|
-| `POST /api/disputes` | a party | Upserts the job's dispute row (the reason lives here) and returns the `escrow.open_dispute` XDR. Idempotent per job. |
+| `POST /api/disputes` | a party | Upserts the job's dispute row (the reason lives here) and returns the `escrow.open_dispute` XDR. Idempotent per job: an existing row is returned with `xdr: null` (and `txHash` attached when supplied). |
+| `POST /api/disputes/reconcile` | a party | Recovers a dispute that reached the chain but is missing/unlinked off-chain: resolves the id via `dispute_for` (or uses a supplied `onChainId`), verifies ownership, upserts one row and returns `{dispute, reconciled, onChainId, verifiedAt}`. |
 | `GET /api/disputes/:id` | anyone | The row, with its party addresses. |
 | `GET /api/disputes/:id/evidence` | a party or an `ARBITRATOR_ADDRESSES` member | Notes and attachments, oldest first. |
-| `POST /api/disputes/:id/evidence` | a party | Adds a note and/or attachment while the dispute is `RAISED`. |
+| `POST /api/disputes/:id/evidence` | a party | Adds a note and/or validated attachment while the dispute is `RAISED`. |
 | `POST /api/disputes/:id/raise` | a party | Returns the `dispute.raise` XDR, using the stored reason. `409` if the dispute is already on-chain. |
-| `POST /api/disputes/:id/sync` | a party | Records the on-chain dispute id returned by `raise`. |
-| `POST /api/disputes/:id/resolve` | an `ARBITRATOR_ADDRESSES` member | Returns the `dispute.arbitrate` XDR for a split. `409` until the dispute is on-chain. Shares are whole units of the **job's** asset and are converted at that asset's `decimals` (issue #35), so a non-7-decimal token is encoded correctly; an asset the registry does not know is a `400`. |
+| `POST /api/disputes/:id/sync` | a party | Verifies the on-chain dispute belongs to this escrow and was raised by a party, then records its id, status, verification evidence and optional `txHash` (compare-and-set; idempotent for the same id). |
+| `POST /api/disputes/:id/resolve` | an `ARBITRATOR_ADDRESSES` member | Validates panel membership, open status, share precision and that shares equal the escrow's remaining balance; records a `PENDING` resolution attempt and returns `{xdr, attempt}` for `dispute.arbitrate`. Does not mutate the dispute. Shares are whole units of the **job's** asset and are converted at that asset's `decimals` (issue #35), so a non-7-decimal token is encoded correctly; an asset the registry does not know is a `400`. |
+| `POST /api/disputes/:id/resolve/confirm` | an `ARBITRATOR_ADDRESSES` member | Verifies the submitted `arbitrate` transaction through Soroban RPC against the pending attempt, then atomically marks the attempt `CONFIRMED` and the dispute `RESOLVED`. Idempotent for the same `txHash`; a failed/mismatched tx leaves the dispute untouched and records why on the attempt. |
 
 Off-chain checks here are early rejections, not the security boundary: the
 escrow and dispute contracts re-check every precondition on-chain (the escrow is
@@ -226,7 +352,52 @@ member calls `dispute.approve` with the **same** shares before anyone calls
 - There is no slashing or bonding for arbitrators who approve a bad split.
 - The timelock is measured from `open_dispute` and is not extendable; a panel
   that needs more time must rule before the deadline or the client can reclaim.
+- Dispute bonds and active-dispute limits raise the cost of spam but are not a
+  slashing mechanism for arbitrators; the admin decides forfeiture and its
+  recipient manually.
 
 The initial timeout defaults to seven days and is stored in escrow instance
 storage. `escrow.dispute_timeout_seconds()` reads the current value;
 `escrow.set_dispute_timeout(timeout_seconds)` changes it for future disputes.
+
+## Storage TTL and archival behavior
+
+Dispute persistent entries use the same TTL policy as escrow: refresh when the
+remaining TTL drops below **30 days** (`TTL_THRESHOLD`) and extend to **90 days**
+(`TTL_EXTEND_TO`), measured in ledgers (~17,280 ledgers/day).
+
+| Persistent key | Written by | Refreshed by |
+|----------------|------------|--------------|
+| `Dispute(dispute_id)` | `raise`, `approve`, `arbitrate` | `get`, and every state change through `approve`/`arbitrate` |
+| `EscrowDispute(escrow_contract, escrow_id)` | `raise` | `dispute_for` (view) |
+| `Approval(dispute_id, panel_version, arbitrator)` | `approve` | `approve` (re-vote) and `arbitrate` while counting approvals |
+
+Failed calls roll back all state and TTL changes. A rejected duplicate `raise`,
+a `NotFound` lookup, or an `InsufficientApprovals` result therefore does not
+refresh any entry; a successful view or mutation does.
+
+Archival and recovery assumptions for indexers:
+
+- Entries expire only when their TTL reaches zero. Until then they stay
+  readable even below the refresh threshold, and a successful read/write
+  brings them back to the 90-day target.
+- If a persistent entry has already archived, `get` and `dispute_for` return
+  `NotFound` and do not panic. `arbitrate` counts only live approval entries:
+  an archived vote is treated as absent (`InsufficientApprovals`), and an
+  archived dispute returns `NotFound`. `approve` returns `NotFound` for an
+  archived dispute.
+- Because the duplicate-guard mapping is a persistent entry, archiving it
+  removes the on-chain `AlreadyRaised` guard. Restore archived ledger entries
+  with a Stellar Core restore operation before retrying, or reconcile from the
+  `Raised` / `Approved` / `DisputeResolved` events. Do not interpret
+  `dispute_for` `NotFound` as proof that no dispute was ever raised.
+- Tests in `contracts/dispute/src/test.rs` advance the ledger sequence to cover
+  every live key and simulate missing entries to cover archival behavior.
+
+## Which escrow can raise a dispute
+
+`raise` calls the escrow's `dispute_contract()` view and requires it to return
+this dispute contract. An escrow that points at another resolver, or a contract
+that has no such view, is rejected with `EscrowRejected` and nothing is stored.
+A contract that lies about its resolver still passes this check, so the check
+narrows the surface but is not an allowlist.

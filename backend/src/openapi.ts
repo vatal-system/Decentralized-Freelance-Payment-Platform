@@ -38,12 +38,16 @@ import {
   deliverableUploadSchema,
   createJobSchema,
   createProposalSchema,
+  ratingsQuerySchema,
+  savedJobsQuerySchema,
   transactionHistoryQuerySchema,
+  updateJobSchema,
 } from "./lib/schemas";
 import { authSchema, challengeSchema, updateSchema } from "./routes/users";
 import {
   buildCreateSchema,
   recordMilestonesSchema,
+  reclaimMilestoneSchema,
   releaseSchema,
   releasePartialSchema,
   syncSchema as escrowSyncSchema,
@@ -52,8 +56,10 @@ import {
 } from "./routes/escrow";
 import {
   approveSchema,
+  confirmResolutionSchema,
   evidenceSchema,
   raiseSchema,
+  reconcileSchema,
   resolveSchema,
   syncSchema as disputeSyncSchema,
 } from "./routes/disputes";
@@ -61,6 +67,7 @@ import { submitSchema } from "./routes/reputation";
 import { sendMessageSchema } from "./routes/messages";
 import { verifyJobSchema } from "./routes/jobs";
 import { createWebhookSchema } from "./routes/webhooks";
+import { apiTimingSchema, webVitalSchema } from "./routes/telemetry";
 
 // Patches `z` so schemas can be annotated/registered. Called once, before any
 // schema below is registered.
@@ -143,11 +150,40 @@ const milestone = registry.register(
     id: z.string(),
     jobId: z.string(),
     index: z.number().int().describe("Zero-based position in the job's breakdown"),
-    amount: z.string().describe("Whole units of the job's asset, at its precision"),
+    amount: z
+      .string()
+      .describe(
+        "Whole units of the job's asset as a decimal string, at the asset's configured precision " +
+          "(e.g. \"12.5000000\" for a 7-decimal asset). Never a JSON number: values are parsed " +
+          "exactly and inputs with more fractional digits than the asset supports are rejected.",
+      ),
     description: z.string().nullable(),
     status: milestoneStatus,
     deadline: z.string().datetime().nullable(),
     releasedAt: z.string().datetime().nullable(),
+  }),
+);
+
+const pendingMilestoneUpdate = registry.register(
+  "PendingMilestoneUpdate",
+  z.object({
+    id: z.string(),
+    escrowId: z.string(),
+    txHash: z.string().describe("Signed transaction hash awaiting on-chain confirmation"),
+    status: z
+      .enum(["PENDING", "CONFIRMED", "FAILED"])
+      .describe("PENDING until the update_milestones transaction is verified on-chain"),
+    milestones: z
+      .array(
+        z.object({
+          index: z.number().int(),
+          amount: z.string().describe("Decimal string in whole asset units, at asset precision"),
+          deadline: z.string().datetime().nullable(),
+        }),
+      )
+      .describe("Proposed milestones; not active until status is CONFIRMED"),
+    createdAt: z.string().datetime(),
+    confirmedAt: z.string().datetime().nullable(),
   }),
 );
 
@@ -170,6 +206,8 @@ const job = registry.register(
     expiresAt: z.string().datetime().nullable(),
     isVerified: z.boolean().default(false),
     verificationSource: z.string().nullable().optional(),
+    verifiedBy: z.string().nullable().optional(),
+    verifiedAt: z.string().datetime().nullable().optional(),
     milestones: z.array(milestone).optional(),
     client: publicUser.optional(),
     freelancer: publicUser.nullable().optional(),
@@ -187,6 +225,11 @@ const dispute = registry.register(
     status: disputeStatus,
     clientShare: z.string().nullable(),
     freelancerShare: z.string().nullable(),
+    raiseTxHash: z.string().nullable().optional(),
+    resolvedTxHash: z.string().nullable().optional(),
+    resolvedByAddress: z.string().nullable().optional(),
+    onChainVerifiedAt: z.string().datetime().nullable().optional(),
+    verificationEvidence: z.record(z.string(), z.unknown()).nullable().optional(),
     createdAt: z.string().datetime(),
     resolvedAt: z.string().datetime().nullable(),
   }),
@@ -202,6 +245,12 @@ const disputeEvidence = registry.register(
     fileUrl: z.string().nullable(),
     fileSize: z.number().int().nullable(),
     fileType: z.string().nullable(),
+    checksum: z.string().nullable(),
+    contentHash: z.string().nullable().optional(),
+    contentBytes: z.number().int().nullable().optional(),
+    purgedAt: z.string().datetime().nullable().optional(),
+    hasInlineContent: z.boolean(),
+    contentUrl: z.string().nullable(),
     createdAt: z.string().datetime(),
     author: z.object({
       stellarAddress: z.string(),
@@ -209,6 +258,41 @@ const disputeEvidence = registry.register(
     }),
   }),
 );
+
+const disputeEvidenceLimits = z.object({
+  maxItems: z.number().int(),
+  maxBytesPerItem: z.number().int(),
+  maxTotalBytes: z.number().int(),
+});
+
+const disputeEvidenceUsage = z.object({
+  items: z.number().int(),
+  totalBytes: z.number().int(),
+});
+
+const disputeEvidencePage = z.object({
+  evidence: z.array(disputeEvidence),
+  pageInfo: z.object({
+    limit: z.number().int(),
+    hasMore: z.boolean(),
+    nextCursor: z.string().nullable(),
+  }),
+  limits: disputeEvidenceLimits,
+  usage: disputeEvidenceUsage,
+});
+
+const disputeApproval = z.object({
+  id: z.string(),
+  panelVersion: z.number().int(),
+  arbitrator: z.string(),
+  clientShare: z.string(),
+  freelancerShare: z.string(),
+  txHash: z.string().nullable(),
+  ledger: z.number().int(),
+  eventId: z.string(),
+  approvedAt: z.string().datetime(),
+  validForActivePanel: z.boolean(),
+});
 
 const rating = registry.register(
   "Rating",
@@ -311,7 +395,13 @@ const json = (schema: ZodTypeAny, description: string, headers?: HeadersConfig) 
 });
 
 const errors = {
-  400: { description: "The request was rejected (validation or a mapped contract error)" },
+  400: {
+    description:
+      "The request was rejected (validation or a mapped contract error). Monetary amounts must be " +
+      "decimal strings (or base-unit integers where documented) with no more fractional digits than " +
+      "the asset's configured decimals; excess precision, scientific notation, negative/zero values " +
+      "where disallowed and values exceeding i128 bounds are rejected explicitly rather than truncated.",
+  },
   401: { description: "Missing, invalid or expired bearer token" },
   403: { description: "The caller is authenticated but not allowed to do this" },
   404: { description: "The referenced job, dispute or user does not exist" },
@@ -701,6 +791,26 @@ registry.registerPath({
   },
 });
 
+registry.registerPath({
+  method: "patch",
+  path: "/api/jobs/{id}",
+  tags: ["Jobs"],
+  summary: "Edit an unfunded, unassigned CREATED job (client only)",
+  security: auth,
+  request: {
+    params: z.object({ id: z.string() }),
+    body: { content: { "application/json": { schema: updateJobSchema } } },
+  },
+  responses: {
+    200: json(job, "The updated job"),
+    400: errors[400],
+    401: errors[401],
+    403: errors[403],
+    404: errors[404],
+    409: errors[409],
+  },
+});
+
 const proposal = z.object({
   id: z.string(),
   jobId: z.string(),
@@ -774,6 +884,75 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "post",
+  path: "/api/jobs/{jobId}/milestones/{index}/deliverables/{deliverableId}/replace",
+  tags: ["Jobs"],
+  summary: "Replace an existing milestone deliverable with a new version",
+  security: auth,
+  request: {
+    params: z.object({ jobId: z.string(), index: z.coerce.number().int(), deliverableId: z.string() }),
+  },
+  responses: {
+    200: json(z.object({ id: z.string() }), "The replacement deliverable"),
+    400: errors[400],
+    401: errors[401],
+    403: errors[403],
+    404: errors[404],
+    409: errors[409],
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/jobs/{jobId}/milestones/{index}/deliverables/{deliverableId}/content",
+  tags: ["Jobs"],
+  summary: "Download stored deliverable content (client, assigned freelancer or arbitrator only)",
+  security: auth,
+  request: {
+    params: z.object({ jobId: z.string(), index: z.coerce.number().int(), deliverableId: z.string() }),
+  },
+  responses: {
+    200: { description: "Binary deliverable content" },
+    401: errors[401],
+    403: errors[403],
+    404: errors[404],
+  },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/jobs/{jobId}/milestones/{index}/deliverables/{deliverableId}",
+  tags: ["Jobs"],
+  summary: "Delete a milestone deliverable (assigned freelancer only)",
+  security: auth,
+  request: {
+    params: z.object({ jobId: z.string(), index: z.coerce.number().int(), deliverableId: z.string() }),
+  },
+  responses: {
+    200: json(z.object({ deleted: z.boolean(), id: z.string() }), "Deliverable deleted"),
+    400: errors[400],
+    401: errors[401],
+    403: errors[403],
+    404: errors[404],
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/jobs/{jobId}/milestones/{index}/change-requests",
+  tags: ["Jobs"],
+  summary: "List change requests for a milestone",
+  security: auth,
+  request: { params: z.object({ jobId: z.string(), index: z.coerce.number().int() }) },
+  responses: {
+    200: json(z.array(z.object({ id: z.string() })), "Change requests"),
+    401: errors[401],
+    403: errors[403],
+    404: errors[404],
+  },
+});
+
+registry.registerPath({
   method: "put",
   path: "/api/jobs/{id}/assign",
   tags: ["Jobs"],
@@ -809,11 +988,26 @@ registry.registerPath({
   },
 });
 
+const jobVerificationAudit = registry.register(
+  "JobVerificationAudit",
+  z.object({
+    id: z.string(),
+    jobId: z.string(),
+    actorAddress: z.string(),
+    previousIsVerified: z.boolean(),
+    previousVerificationSource: z.string().nullable(),
+    newIsVerified: z.boolean(),
+    newVerificationSource: z.string().nullable(),
+    reason: z.string().nullable(),
+    createdAt: z.string().datetime(),
+  }),
+);
+
 registry.registerPath({
   method: "patch",
   path: "/api/jobs/{id}/verify",
   tags: ["Jobs"],
-  summary: "Update grant / project verification status (admin only)",
+  summary: "Update grant / project verification status (verifier only)",
   security: auth,
   request: {
     params: z.object({ id: z.string() }),
@@ -825,6 +1019,33 @@ registry.registerPath({
     401: errors[401],
     403: errors[403],
     404: errors[404],
+    503: { description: "Verification is unavailable because no verifier allowlist is configured" },
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/jobs/{id}/verification-audit",
+  tags: ["Jobs"],
+  summary: "Read a job's verification provenance and audit trail (verifier only)",
+  security: auth,
+  request: { params: z.object({ id: z.string() }) },
+  responses: {
+    200: json(
+      z.object({
+        id: z.string(),
+        isVerified: z.boolean(),
+        verificationSource: z.string().nullable(),
+        verifiedBy: z.string().nullable(),
+        verifiedAt: z.string().datetime().nullable(),
+        audits: z.array(jobVerificationAudit),
+      }),
+      "Verification provenance and audit rows",
+    ),
+    401: errors[401],
+    403: errors[403],
+    404: errors[404],
+    503: { description: "Verification is unavailable because no verifier allowlist is configured" },
   },
 });
 
@@ -845,10 +1066,23 @@ registry.registerPath({
   method: "get",
   path: "/api/jobs/saved",
   tags: ["Jobs"],
-  summary: "Get bookmarked jobs for the authenticated user",
+  summary: "Get bookmarked jobs for the authenticated user, one page at a time",
   security: auth,
+  request: { query: savedJobsQuerySchema },
   responses: {
-    200: json(z.array(job), "Bookmarked jobs"),
+    200: json(
+      z.object({
+        data: z.array(job),
+        pagination: z.object({
+          total: z.number(),
+          page: z.number(),
+          limit: z.number(),
+          totalPages: z.number(),
+          hasMore: z.boolean(),
+        }),
+      }),
+      "A page of bookmarked jobs",
+    ),
     401: errors[401],
   },
 });
@@ -907,6 +1141,18 @@ registry.registerPath({
 
 registry.registerPath({
   method: "post",
+  path: "/api/escrow/build/cancel",
+  tags: ["Escrow"],
+  summary: "Build escrow.cancel",
+  description:
+    "The client closes an unfunded `Created` escrow on-chain; it becomes `Cancelled`.",
+  security: auth,
+  request: { body: { content: { "application/json": { schema: escrowSyncSchema } } } },
+  responses: { 200: json(unsignedTransaction, "Unsigned transaction"), 400: errors[400], 401: errors[401] },
+});
+
+registry.registerPath({
+  method: "post",
   path: "/api/escrow/build/release",
   tags: ["Escrow"],
   summary: "Build escrow.release_milestone",
@@ -921,7 +1167,9 @@ registry.registerPath({
   tags: ["Escrow"],
   summary: "Build escrow.release_partial",
   description:
-    "The client releases part of a milestone; `amount` is in whole asset units and is converted to base units.",
+    "The client releases part of a milestone; `amount` is a decimal string in whole asset units, parsed " +
+    "exactly using the asset's configured decimals (never a JS float). Inputs with more fractional " +
+    "digits than the asset supports, scientific notation, or values outside i128 bounds are rejected.",
   security: auth,
   request: { body: { content: { "application/json": { schema: releasePartialSchema } } } },
   responses: {
@@ -957,9 +1205,25 @@ registry.registerPath({
 
 registry.registerPath({
   method: "post",
+  path: "/api/escrow/build/reclaim-milestone",
+  tags: ["Escrow"],
+  summary: "Build escrow.reclaim_milestone",
+  description:
+    "The client reclaims one overdue milestone's unreleased remainder once that milestone's own deadline has passed.",
+  security: auth,
+  request: { body: { content: { "application/json": { schema: reclaimMilestoneSchema } } } },
+  responses: { 200: json(unsignedTransaction, "Unsigned transaction"), 400: errors[400], 401: errors[401] },
+});
+
+registry.registerPath({
+  method: "post",
   path: "/api/escrow/build/update-milestones",
   tags: ["Escrow"],
   summary: "Build escrow.update_milestones (client, before funding)",
+  description:
+    "Milestone amounts are decimal strings at the asset's configured precision (or base-unit integers " +
+    "where documented); excess precision, scientific notation and out-of-range values are rejected. " +
+    "Deadlines must satisfy the contract's milestone deadline rules.",
   security: auth,
   request: { body: { content: { "application/json": { schema: updateMilestonesSchema } } } },
   responses: { 200: json(unsignedTransaction, "Unsigned transaction"), 400: errors[400], 401: errors[401], 403: errors[403], 404: errors[404] },
@@ -970,6 +1234,9 @@ registry.registerPath({
   path: "/api/escrow/build/milestones-batch",
   tags: ["Escrow"],
   summary: "Build batch milestone update transaction (client, before funding, issue #266)",
+  description:
+    "Milestone amounts are decimal strings at the asset's configured precision (or base-unit integers " +
+    "where documented); excess precision, scientific notation and out-of-range values are rejected.",
   security: auth,
   request: { body: { content: { "application/json": { schema: milestonesBatchSchema } } } },
   responses: {
@@ -989,12 +1256,32 @@ registry.registerPath({
   path: "/api/escrow/{escrowId}/milestones",
   tags: ["Escrow"],
   summary: "Record a confirmed milestone edit",
+  description:
+    "Requires the signed `update_milestones` transaction hash. The on-chain transaction/event/state is " +
+    "verified before any DB milestone rows are activated; until then the edit is stored as a pending " +
+    "update intent and the job's active milestones are unchanged. Retries with the same tx hash are " +
+    "idempotent. Amounts are decimal strings at the asset's configured precision (or base-unit integers " +
+    "where documented); excess precision and out-of-range values are rejected.",
   security: auth,
   request: {
     params: z.object({ escrowId: z.string() }),
     body: { content: { "application/json": { schema: recordMilestonesSchema } } },
   },
-  responses: { 200: json(job, "The updated job with its new milestones"), 400: errors[400], 401: errors[401], 403: errors[403], 404: errors[404] },
+  responses: {
+    200: json(
+      job.extend({ pendingMilestoneUpdate: pendingMilestoneUpdate.nullable().optional() }),
+      "The job with its active milestones and, when confirmation is still pending, the pending update intent",
+    ),
+    202: json(
+      z.object({ pendingMilestoneUpdate }),
+      "The update intent was recorded and is awaiting on-chain confirmation; active milestones are unchanged",
+    ),
+    400: errors[400],
+    401: errors[401],
+    403: errors[403],
+    404: errors[404],
+    409: errors[409],
+  },
 });
 
 registry.registerPath({
@@ -1015,10 +1302,36 @@ registry.registerPath({
   path: "/api/escrow/{escrowId}/receipt",
   tags: ["Escrow"],
   summary: "Get escrow receipt",
+  description:
+    "Totals are computed from on-chain base units (released, reclaimed/refunded and dispute shares) and " +
+    "conserved against the deposited amount. Reclaimed funds are reported separately and never counted " +
+    "as freelancer released earnings. Dispute resolution shares are loaded from the dispute records and " +
+    "rendered in the response.",
   request: { params: z.object({ escrowId: z.string() }) },
   responses: {
     200: {
-      ...json(z.record(z.string(), z.unknown()), "Escrow receipt"),
+      ...json(
+        z.object({
+          escrowId: z.string(),
+          asset: z.string(),
+          decimals: z.number().int().describe("Configured decimals for the asset"),
+          deposited: z.string().describe("Total deposited, as a decimal string in whole asset units"),
+          released: z.string().describe("Total released to the freelancer, excluding reclaimed funds"),
+          reclaimed: z.string().describe("Total reclaimed/refunded to the client"),
+          disputes: z
+            .array(
+              z.object({
+                id: z.string(),
+                status: disputeStatus,
+                clientShare: z.string().nullable().describe("Client share in whole asset units"),
+                freelancerShare: z.string().nullable().describe("Freelancer share in whole asset units"),
+                resolvedAt: z.string().datetime().nullable(),
+              }),
+            )
+            .describe("Dispute records and their on-chain resolution shares"),
+        }),
+        "Escrow receipt",
+      ),
       headers: {
         ETag: { schema: { type: "string" }, description: "Entity tag for caching" },
         "Cache-Control": { schema: { type: "string" }, description: "Cache control directives" },
@@ -1038,15 +1351,92 @@ registry.registerPath({
   method: "post",
   path: "/api/disputes",
   tags: ["Disputes"],
-  summary: "Record a dispute and build escrow.open_dispute",
+  summary: "Record a dispute and build escrow.open_dispute (idempotent per job)",
   security: auth,
   request: { body: { content: { "application/json": { schema: raiseSchema } } } },
   responses: {
-    201: json(z.object({ dispute, xdr: z.string() }), "The dispute row and its unsigned transaction"),
+    201: json(
+      z.object({ dispute, xdr: z.string().nullable() }),
+      "The dispute row and its unsigned transaction (xdr is null when an existing row is returned)",
+    ),
     400: errors[400],
     401: errors[401],
     403: errors[403],
     404: errors[404],
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/disputes/reconcile",
+  tags: ["Disputes"],
+  summary: "Recover or link the on-chain dispute for a job",
+  description:
+    "Resolves the dispute id from the request or `dispute_for(escrow)`, verifies on-chain ownership, and upserts one dispute row per job. Idempotent and conflict-safe.",
+  security: auth,
+  request: {
+    body: { content: { "application/json": { schema: reconcileSchema } } },
+  },
+  responses: {
+    200: json(
+      z.object({
+        dispute,
+        reconciled: z.boolean(),
+        onChainId: z.string(),
+        verifiedAt: z.string().datetime(),
+      }),
+      "The reconciled dispute",
+    ),
+    400: errors[400],
+    401: errors[401],
+    403: errors[403],
+    404: errors[404],
+    409: errors[409],
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/disputes/economics",
+  tags: ["Disputes"],
+  summary: "Read admin-configured dispute bond and active-dispute limit",
+  description:
+    "Reads `dispute_bond()` and `max_active_disputes()` from the escrow contract. Returns 502 when the chain cannot be read rather than fabricated defaults.",
+  responses: {
+    200: json(
+      z.object({
+        bondAmount: z.string(),
+        maxActiveDisputesPerAddress: z.number().int(),
+        asset: z.string(),
+      }),
+      "Configured anti-griefing economics",
+    ),
+    502: { description: "Escrow economics read failed" },
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/disputes/{id}/approvals",
+  tags: ["Disputes"],
+  summary: "List indexed arbitrator approvals and the active panel consensus",
+  description:
+    "Approvals are persisted from on-chain `approved` events and keyed by dispute, panel version and arbitrator. Includes live `panelVersion`, `threshold` and `panel`; returns 502 if the dispute contract cannot be read.",
+  request: { params: z.object({ id: z.string() }) },
+  responses: {
+    200: json(
+      z.object({
+        disputeId: z.string(),
+        onChainId: z.string(),
+        panelVersion: z.number().int(),
+        threshold: z.number().int(),
+        panel: z.array(z.string()),
+        approvals: z.array(disputeApproval),
+      }),
+      "Approval audit trail and active consensus configuration",
+    ),
+    404: errors[404],
+    502: { description: "Dispute contract read failed" },
   },
 });
 
@@ -1063,13 +1453,72 @@ registry.registerPath({
   method: "get",
   path: "/api/disputes/{id}/evidence",
   tags: ["Disputes"],
-  summary: "List notes and attachments attached to a dispute",
+  summary: "List notes and attachments attached to a dispute (paginated, bounded)",
   description:
-    "Visible to the job's client and freelancer and to configured arbitrators; everyone else receives 403.",
+    "Visible to the job's client and freelancer and to configured arbitrators; everyone else receives 403. Returns metadata only (inline data-URL payloads are stripped and fetched via contentUrl), plus cursor pageInfo, per-dispute limits and current usage. Evidence is immutable after arbitration starts.",
   security: auth,
-  request: { params: z.object({ id: z.string() }) },
+  request: {
+    params: z.object({ id: z.string() }),
+    query: z.object({
+      limit: z.coerce.number().int().min(1).max(50).optional(),
+      cursor: z.string().optional(),
+    }),
+  },
   responses: {
-    200: json(z.array(disputeEvidence), "The evidence, oldest first"),
+    200: json(disputeEvidencePage, "One page of evidence metadata, limits and usage"),
+    400: errors[400],
+    401: errors[401],
+    403: errors[403],
+    404: errors[404],
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/disputes/{id}/evidence/{evidenceId}/content",
+  tags: ["Disputes"],
+  summary: "Download one inline evidence attachment's bytes",
+  description:
+    "Same authorization as the evidence list. Serves inline data-URL attachments on demand; external http(s) attachments keep their direct URL in the listing metadata.",
+  security: auth,
+  request: {
+    params: z.object({ id: z.string(), evidenceId: z.string() }),
+  },
+  responses: {
+    200: { description: "Raw attachment bytes" },
+    401: errors[401],
+    403: errors[403],
+    404: errors[404],
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/disputes/{id}/evidence/access-logs",
+  tags: ["Disputes"],
+  summary: "List audit log entries for dispute evidence reads and downloads",
+  description:
+    "Restricted to the job's client, freelancer, and configured arbitrators. Returns actor address, action, evidenceId, and timestamp without exposing evidence payloads.",
+  security: auth,
+  request: {
+    params: z.object({ id: z.string() }),
+  },
+  responses: {
+    200: json(
+      z.object({
+        logs: z.array(
+          z.object({
+            id: z.string(),
+            disputeId: z.string(),
+            evidenceId: z.string().nullable(),
+            actorAddress: z.string(),
+            action: z.string(),
+            createdAt: z.string().datetime(),
+          }),
+        ),
+      }),
+      "Recent evidence access log entries",
+    ),
     401: errors[401],
     403: errors[403],
     404: errors[404],
@@ -1081,18 +1530,28 @@ registry.registerPath({
   path: "/api/disputes/{id}/evidence",
   tags: ["Disputes"],
   summary: "Add a note and/or attachment to a dispute (either party, before arbitration)",
+  description:
+    "Enforced transactionally under a per-dispute advisory lock: max 30 items and 20 MiB aggregate attachments per dispute, max 2 MiB per item. Exceeding a quota returns a typed 4xx (EVIDENCE_COUNT_LIMIT, EVIDENCE_BYTES_LIMIT, EVIDENCE_ITEM_TOO_LARGE).",
   security: auth,
   request: {
     params: z.object({ id: z.string() }),
     body: { content: { "application/json": { schema: evidenceSchema } } },
   },
   responses: {
-    201: json(disputeEvidence, "The recorded evidence"),
+    201: json(
+      z.object({
+        evidence: disputeEvidence,
+        usage: disputeEvidenceUsage,
+        limits: disputeEvidenceLimits,
+      }),
+      "The recorded evidence with updated quota usage",
+    ),
     400: errors[400],
     401: errors[401],
     403: errors[403],
     404: errors[404],
     409: errors[409],
+    413: { description: "Attachment exceeds the per-item byte limit" },
   },
 });
 
@@ -1110,13 +1569,19 @@ registry.registerPath({
   method: "post",
   path: "/api/disputes/{id}/sync",
   tags: ["Disputes"],
-  summary: "Record the on-chain dispute id",
+  summary: "Verify and record the on-chain dispute id",
   security: auth,
   request: {
     params: z.object({ id: z.string() }),
     body: { content: { "application/json": { schema: disputeSyncSchema } } },
   },
-  responses: { 200: json(dispute, "The updated dispute"), 401: errors[401], 403: errors[403], 404: errors[404] },
+  responses: {
+    200: json(dispute, "The updated dispute"),
+    401: errors[401],
+    403: errors[403],
+    404: errors[404],
+    409: errors[409],
+  },
 });
 
 registry.registerPath({
@@ -1144,20 +1609,89 @@ registry.registerPath({
   method: "post",
   path: "/api/disputes/{id}/resolve",
   tags: ["Disputes"],
-  summary: "Build dispute.arbitrate (arbitrator only)",
+  summary: "Record a pending resolution intent and build dispute.arbitrate (arbitrator only)",
+  description:
+    "Validates the shares against the escrow's on-chain remaining balance and stores a pending resolution attempt. The dispute is not marked RESOLVED until POST /{id}/resolve/confirm verifies the transaction.",
   security: auth,
   request: {
     params: z.object({ id: z.string() }),
     body: { content: { "application/json": { schema: resolveSchema } } },
   },
   responses: {
-    200: json(unsignedTransaction, "Unsigned transaction"),
+    200: json(
+      z.object({ xdr: z.string(), attempt: z.object({ id: z.string(), status: z.string() }).optional() }),
+      "Unsigned transaction and the pending resolution attempt",
+    ),
     400: errors[400],
     401: errors[401],
     403: errors[403],
     404: errors[404],
     409: errors[409],
     503: { description: "No arbitrator panel available (empty on-chain panel and no ARBITRATOR_ADDRESSES fallback) — resolution fails closed" },
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/disputes/queue",
+  tags: ["Disputes"],
+  summary: "List disputes awaiting arbitrator review",
+  security: auth,
+  responses: {
+    200: json(z.array(dispute), "Queued disputes"),
+    401: errors[401],
+    403: errors[403],
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/disputes/{id}/events",
+  tags: ["Disputes"],
+  summary: "List chain events associated with a dispute",
+  security: auth,
+  request: { params: z.object({ id: z.string() }) },
+  responses: {
+    200: json(z.array(z.object({ id: z.string() })), "Dispute events"),
+    401: errors[401],
+    403: errors[403],
+    404: errors[404],
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/disputes/{id}/resolution",
+  tags: ["Disputes"],
+  summary: "Get the immutable resolution record for a dispute",
+  security: auth,
+  request: { params: z.object({ id: z.string() }) },
+  responses: {
+    200: json(z.object({ id: z.string() }), "Dispute resolution"),
+    401: errors[401],
+    403: errors[403],
+    404: errors[404],
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/disputes/{id}/resolve/confirm",
+  tags: ["Disputes"],
+  summary: "Confirm a resolution transaction on-chain and mark the dispute RESOLVED (arbitrator only)",
+  security: auth,
+  request: {
+    params: z.object({ id: z.string() }),
+    body: { content: { "application/json": { schema: confirmResolutionSchema } } },
+  },
+  responses: {
+    200: json(dispute, "The resolved dispute"),
+    400: errors[400],
+    401: errors[401],
+    403: errors[403],
+    404: errors[404],
+    409: errors[409],
+    503: { description: "Soroban RPC unavailable or arbitrator panel not configured" },
   },
 });
 
@@ -1181,13 +1715,41 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "post",
+  path: "/api/reputation/confirm",
+  tags: ["Reputation"],
+  summary: "Confirm a submitted rating transaction on-chain",
+  security: auth,
+  responses: {
+    200: json(rating, "Confirmed rating"),
+    400: errors[400],
+    401: errors[401],
+    404: errors[404],
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/reputation/reject",
+  tags: ["Reputation"],
+  summary: "Mark a pending rating submission as rejected",
+  security: auth,
+  responses: {
+    200: json(rating, "Rejected rating"),
+    400: errors[400],
+    401: errors[401],
+    404: errors[404],
+  },
+});
+
+registry.registerPath({
   method: "get",
   path: "/api/reputation/{address}",
   tags: ["Reputation"],
   summary: "Get an address's weighted aggregate reputation",
   description:
     "Mirrors `reputation.get_aggregate`: each counted rating is weighted by its escrow's " +
-    "total amount (normalized to 7 decimals, so token precision does not matter), and each escrow counts once per rater. `totalScore` and " +
+    "total amount (normalized to the asset's configured decimals, so token precision does not matter), and each escrow counts once per rater. `totalScore` and " +
     "`weight` are the contract's u64 fields as decimal strings; `averageScore` is " +
     "`totalScore / weight` (0 when there are no counted ratings).",
   request: { params: z.object({ address: z.string() }) },
@@ -1211,9 +1773,42 @@ registry.registerPath({
   path: "/api/reputation/{address}/ratings",
   tags: ["Reputation"],
   summary: "List ratings received by address",
-  request: { params: z.object({ address: z.string() }) },
+  description:
+    "Cursor-paginated list of confirmed ratings received, newest first. Each row " +
+    "contains only the public rater address and the minimal job summary.",
+  request: {
+    params: z.object({ address: z.string() }),
+    query: ratingsQuerySchema,
+  },
   responses: {
-    200: json(z.array(rating), "List of ratings"),
+    200: json(
+      z.object({
+        data: z.array(
+          z.object({
+            id: z.string(),
+            score: z.number().int().min(1).max(5),
+            comment: z.string().nullable(),
+            createdAt: z.string().datetime(),
+            job: z
+              .object({
+                id: z.string(),
+                title: z.string(),
+                escrowId: z.union([z.string(), z.number()]).nullable(),
+                status: z.string(),
+              })
+              .nullable(),
+            rater: z.object({ stellarAddress: z.string() }).nullable(),
+          }),
+        ),
+        pagination: z.object({
+          limit: z.number().int(),
+          total: z.number().int(),
+          nextCursor: z.string().nullable(),
+        }),
+      }),
+      "A page of ratings with total count and next cursor",
+    ),
+    400: errors[400],
   },
 });
 
@@ -1349,6 +1944,41 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "patch",
+  path: "/api/webhooks/{id}",
+  tags: ["Webhooks"],
+  summary: "Enable or disable a webhook subscription",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: {
+      content: {
+        "application/json": {
+          schema: z.object({ isActive: z.boolean() }),
+        },
+      },
+    },
+  },
+  responses: {
+    200: json(webhookSubscription, "The updated webhook subscription"),
+    404: errors[404],
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/webhooks/{id}/rotate-secret",
+  tags: ["Webhooks"],
+  summary: "Rotate a webhook subscription signing secret",
+  request: {
+    params: z.object({ id: z.string() }),
+  },
+  responses: {
+    200: json(z.object({ id: z.string(), secret: z.string() }), "New signing secret"),
+    404: errors[404],
+  },
+});
+
+registry.registerPath({
   method: "delete",
   path: "/api/webhooks/{id}",
   tags: ["Webhooks"],
@@ -1359,6 +1989,38 @@ registry.registerPath({
   responses: {
     200: json(z.object({ deleted: z.boolean(), id: z.string() }), "Deletion confirmation"),
     404: errors[404],
+  },
+});
+
+// ---------------------------------------------------------------------------
+// Telemetry (issue #560)
+// ---------------------------------------------------------------------------
+
+registry.registerPath({
+  method: "post",
+  path: "/api/telemetry/web-vitals",
+  tags: ["Telemetry"],
+  summary: "Record a sampled, privacy-safe browser Web Vital",
+  request: {
+    body: { content: { "application/json": { schema: webVitalSchema } } },
+  },
+  responses: {
+    204: { description: "Vital accepted (no body)" },
+    400: errors[400],
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/telemetry/api-timing",
+  tags: ["Telemetry"],
+  summary: "Record sampled browser-observed API request timing",
+  request: {
+    body: { content: { "application/json": { schema: apiTimingSchema } } },
+  },
+  responses: {
+    204: { description: "Timing accepted (no body)" },
+    400: errors[400],
   },
 });
 
@@ -1391,5 +2053,6 @@ export const openApiDocument = new OpenApiGeneratorV3(registry.definitions).gene
     { name: "Reputation", description: "On-chain ratings and aggregates" },
     { name: "Messages", description: "Job-scoped conversation between the two participants" },
     { name: "Webhooks", description: "Event delivery subscriptions for external integrations" },
+    { name: "Telemetry", description: "Privacy-safe browser performance beacons" },
   ],
 });

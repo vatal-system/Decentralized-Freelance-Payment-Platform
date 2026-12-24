@@ -55,8 +55,11 @@ Details:
 - the same whole amount weighs the same in any token, and a `u64` weight holds
   up to ~1.8 × 10^12 whole tokens per escrow;
 - for tokens with more than 7 decimals, amounts below 10^-7 of a token truncate;
-  a job that truncates to zero weight is stored but not counted, like a
-  zero-amount escrow;
+  a job that truncates to zero weight (like a zero-amount escrow) is rejected
+  with `ZeroWeight` (#15) before anything is stored, so no rating is ever
+  stored without counting;
+- aggregate updates use checked arithmetic: an overflow fails the call with
+  `Overflow` and leaves the rating and aggregate storage unchanged;
 - a token that does not answer `decimals()` makes `submit` fail with
   `TokenDecimalsUnavailable` rather than guess a scale;
 - weights are *not* converted to a common currency: 10 of a token and 10 of a
@@ -74,7 +77,7 @@ review):
   the `RatingCounted(ratee, rater, escrow_id)` marker;
 - each counted row is weighted by `Job.totalAmount` scaled to 7 decimals
   (`WEIGHT_DECIMALS`), the same normalized weight the contract computes;
-- a zero-weight row (a zero or sub-10^-7 amount) is not counted, matching the contract's `if weight > 0` guard.
+- a zero-weight row (a zero or sub-10^-7 amount) is not counted; the contract now rejects such ratings (`ZeroWeight`), so only rows from before that rule can be zero-weight.
 
 The response extends the previous shape without breaking it:
 
@@ -132,6 +135,13 @@ growing per-ratee list is deserialized or rewritten.
   escrows buys many votes, but each carries only its own tiny weight, so it
   cannot outweigh a genuinely large job (see the residual risk below).
 
+## Upgrading
+
+`set_code(new_wasm_hash)` upgrades the contract in place (admin only) and emits
+`CodeUpdated`. Install the new wasm first, keep the `DataKey` layout compatible,
+and roll back by calling `set_code` with the previous hash. A deployment that
+predates `set_code` has to be redeployed once to gain it.
+
 ## Storage layout (upgrade note)
 
 The aggregate lives under `DataKey::Aggregate(address)`, and the anti-spam
@@ -167,3 +177,45 @@ Consequences:
   follow-up.
 
 This is a mitigation, not a guarantee.
+
+## Storage TTL and archival behavior
+
+Reputation persistent entries use the shared TTL policy: refresh when the
+remaining TTL drops below **30 days** (`TTL_THRESHOLD`) and extend to **90 days**
+(`TTL_EXTEND_TO`), measured in ledgers (~17,280 ledgers/day).
+
+| Persistent key | Written by | Refreshed by |
+|----------------|------------|--------------|
+| `Rating(rater, escrow_id)` | `submit` | `get_rating` (view) |
+| `RatingCounted(ratee, rater, escrow_id)` | `submit` | `submit` when the marker already exists (e.g. after a raw `Rating` archives) |
+| `Aggregate(ratee)` | `submit` | `get_aggregate` (view) and `submit` |
+
+Failed calls roll back all state and TTL changes. A duplicate `submit` returns
+`AlreadyRated` without refreshing the `Rating` entry; a successful `get_rating`
+read does refresh it.
+
+Archival and recovery assumptions for indexers:
+
+- Live entries below the refresh threshold remain readable, and a successful
+  read/write extends them back to the 90-day target.
+- An archived `Rating` makes `get_rating` return `NotFound` (no panic). If the
+  `RatingCounted` marker survives, resubmitting the rating restores the raw
+  `Rating` but does **not** increment the aggregate again, so the aggregate
+  cannot be double-counted.
+- An archived `Aggregate` makes `get_aggregate` return the zero aggregate (no
+  panic). Do not rely on a resubmission to rebuild it while `RatingCounted`
+  survives: the surviving marker suppresses the increment. Restore the archived
+  entry with a Stellar Core restore operation, or rebuild from the `Rated`
+  events and raw ratings.
+- If both `Rating` and `RatingCounted` archive, resubmission is accepted as a
+  new counted rating. Restore archived entries before retrying a disputed
+  rating so the anti-double-count marker is present.
+- Tests in `contracts/reputation/src/test.rs` advance the ledger sequence for
+  every key and simulate missing entries to cover archival behavior.
+
+## Pausing
+
+The admin can pause the contract with `pause()` and resume it with `unpause()`.
+While paused, `submit` fails with `Paused` and changes nothing; every view still
+works. Escrow and dispute have their own pause flags, so payments are not
+affected.

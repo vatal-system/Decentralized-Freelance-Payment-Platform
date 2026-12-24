@@ -37,8 +37,11 @@ const h = vi.hoisted(() => ({
   rating: {
     findUnique: vi.fn(),
     create: vi.fn(),
+    update: vi.fn(),
     findMany: vi.fn(),
+    count: vi.fn(),
   },
+  getTransaction: vi.fn(),
 }));
 
 vi.mock("../db", () => ({ prisma: { job: h.job, user: h.user, rating: h.rating } }));
@@ -52,11 +55,14 @@ vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
     async simulateTransaction() {
       return { result: { retval: actual.xdr.ScVal.scvVoid() } };
     }
+    async getTransaction(txHash: string) {
+      return h.getTransaction(txHash);
+    }
   }
   return {
     ...actual,
-    SorobanRpc: {
-      ...actual.SorobanRpc,
+    rpc: {
+      ...actual.rpc,
       Server: FakeServer,
       assembleTransaction: () => ({ build: () => ({ toXDR: () => "assembled-xdr" }) }),
     },
@@ -97,12 +103,17 @@ beforeEach(() => {
     h.user.findUnique,
     h.rating.findUnique,
     h.rating.create,
+    h.rating.update,
     h.rating.findMany,
+    h.rating.count,
+    h.getTransaction,
   ]) {
     fn.mockReset();
   }
   // Default: no existing rating.
   h.rating.findUnique.mockResolvedValue(null);
+  h.rating.findMany.mockResolvedValue([]);
+  h.rating.count.mockResolvedValue(0);
 });
 
 async function tokenFor(address: string): Promise<string> {
@@ -144,8 +155,8 @@ describe("POST /api/reputation — duplicate rating handling", () => {
     h.user.findUnique.mockImplementation(({ where }: { where: { stellarAddress: string } }) =>
       Promise.resolve(
         where.stellarAddress === RATER
-          ? { id: "user_client", stellarAddress: RATER, sessions: [] }
-          : { id: "user_fl", stellarAddress: RATEE, sessions: [] },
+          ? { id: "user_client", stellarAddress: RATER, sessions: [{ tokenVersion: 0 }] }
+          : { id: "user_fl", stellarAddress: RATEE, sessions: [{ tokenVersion: 0 }] },
       ),
     );
   });
@@ -168,12 +179,12 @@ describe("POST /api/reputation — duplicate rating handling", () => {
     expect(h.rating.create).toHaveBeenCalledOnce();
   });
 
-  it("returns 409 when an off-chain rating row already exists", async () => {
-    // Simulate a previously-persisted (but maybe never submitted) row.
+  it("returns 409 when a CONFIRMED rating row already exists", async () => {
     h.rating.findUnique.mockResolvedValue({
       id: "rating_1",
       raterId: "user_client",
       jobId: "job_1",
+      status: "CONFIRMED",
     });
 
     const res = await postRating({ jobId: "job_1", rateeAddress: RATEE, score: 5 });
@@ -183,6 +194,45 @@ describe("POST /api/reputation — duplicate rating handling", () => {
     expect(String(typeof b1.error === "object" ? b1.error?.message : b1.error)).toMatch(/already rated/i);
     // Nothing was built: the check fires before the chain call.
     expect(h.rating.create).not.toHaveBeenCalled();
+  });
+
+  it("allows retrying when previous rating intent was PENDING, REJECTED, or FAILED (#524)", async () => {
+    h.rating.findUnique.mockResolvedValue({
+      id: "rating_1",
+      raterId: "user_client",
+      jobId: "job_1",
+      status: "REJECTED",
+    });
+    h.rating.update.mockResolvedValue({
+      id: "rating_1",
+      jobId: "job_1",
+      raterId: "user_client",
+      rateeId: "user_fl",
+      score: 5,
+      comment: "Retried after wallet rejection",
+      status: "PENDING",
+    });
+
+    const res = await postRating({
+      jobId: "job_1",
+      rateeAddress: RATEE,
+      score: 5,
+      comment: "Retried after wallet rejection",
+    });
+
+    expect(res.status).toBe(201);
+    expect(res.body.xdr).toBe("assembled-xdr");
+    expect(h.rating.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: "rating_1" },
+        data: expect.objectContaining({
+          score: 5,
+          status: "PENDING",
+          txHash: null,
+          failureReason: null,
+        }),
+      }),
+    );
   });
 
   it("maps a concurrent P2002 unique-constraint violation to 409, not 500", async () => {
@@ -235,7 +285,38 @@ describe("POST /api/reputation — duplicate rating handling", () => {
 
     expect(res.status).toBe(201);
     expect(h.rating.create).toHaveBeenCalledWith({
-      data: { jobId: "job_1", raterId: "user_fl", rateeId: "user_client", score: 5 },
+      data: {
+        jobId: "job_1",
+        raterId: "user_fl",
+        rateeId: "user_client",
+        score: 5,
+        comment: null,
+        status: "PENDING",
+      },
+    });
+  });
+
+  it("sanitizes the rating comment before persisting it", async () => {
+    h.rating.findUnique.mockResolvedValue(null);
+    h.rating.create.mockResolvedValue({ id: "rating_3", score: 4, comment: "Great work", status: "PENDING" });
+
+    const res = await postRating({
+      jobId: "job_1",
+      rateeAddress: RATEE,
+      score: 4,
+      comment: "<script>alert(1)</script>Great <b>work</b>\u0000\nThanks",
+    });
+
+    expect(res.status).toBe(201);
+    expect(h.rating.create).toHaveBeenCalledWith({
+      data: {
+        jobId: "job_1",
+        raterId: "user_client",
+        rateeId: "user_fl",
+        score: 4,
+        comment: "Great work\nThanks",
+        status: "PENDING",
+      },
     });
   });
 
@@ -270,7 +351,7 @@ describe("POST /api/reputation — duplicate rating handling", () => {
   it("returns 400 with a readable message when simulation fails with AlreadyRated (#5)", async () => {
     h.rating.findUnique.mockResolvedValue(null);
     // Override the SDK mock to return a simulation error for this test only.
-    const { SorobanRpc } = await import("@stellar/stellar-sdk");
+    const { rpc: SorobanRpc } = await import("@stellar/stellar-sdk");
     // Re-mock just the simulation method to return an error.
     vi.spyOn(
       SorobanRpc.Server.prototype,
@@ -369,5 +450,235 @@ describe("GET /api/reputation/:address — weighted aggregate", () => {
       count: 0,
       totalRatings: 0,
     });
+  });
+
+  it("excludes PENDING/FAILED/REJECTED ratings from aggregate and list queries (#524)", async () => {
+    h.rating.findMany.mockResolvedValue([]);
+
+    await getAggregate(RATEE);
+    expect(h.rating.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { ratee: { stellarAddress: RATEE }, status: "CONFIRMED" },
+      }),
+    );
+
+    h.rating.findMany.mockClear();
+    await fetch(`${baseUrl}/api/reputation/${RATEE}/ratings`);
+    expect(h.rating.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { ratee: { stellarAddress: RATEE }, status: "CONFIRMED" },
+      }),
+    );
+  });
+});
+
+describe("GET /api/reputation/:address/ratings — cursor pagination (#450)", () => {
+  const ratingRow = (id: string, score = 5) => ({
+    id,
+    score,
+    comment: null,
+    createdAt: new Date("2026-01-03T00:00:00.000Z"),
+    job: { id: `job_${id}`, title: "Landing page redesign", escrowId: 7n, status: "COMPLETED" },
+    rater: { stellarAddress: RATER },
+  });
+
+  it("returns a page envelope with total and nextCursor", async () => {
+    h.rating.findMany.mockResolvedValue([ratingRow("r1"), ratingRow("r2"), ratingRow("r3")]);
+    h.rating.count.mockResolvedValue(5);
+
+    const res = await fetch(`${baseUrl}/api/reputation/${RATEE}/ratings?limit=2`);
+    const body = (await res.json()) as {
+      data: Array<Record<string, unknown>>;
+      pagination: { limit: number; total: number; nextCursor: string | null };
+    };
+
+    expect(res.status).toBe(200);
+    expect(body.data.map((row) => row.id)).toEqual(["r1", "r2"]);
+    expect(body.pagination).toEqual({ limit: 2, total: 5, nextCursor: "r2" });
+    expect(h.rating.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        take: 3,
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        where: { ratee: { stellarAddress: RATEE }, status: "CONFIRMED" },
+      }),
+    );
+    // No cursor on the first page.
+    expect(h.rating.findMany.mock.calls[0][0]).not.toHaveProperty("cursor");
+  });
+
+  it("uses the cursor to fetch the next page and returns null nextCursor at the end", async () => {
+    h.rating.findMany.mockResolvedValue([ratingRow("r4")]);
+    h.rating.count.mockResolvedValue(4);
+
+    const res = await fetch(
+      `${baseUrl}/api/reputation/${RATEE}/ratings?limit=2&cursor=r3`,
+    );
+    const body = (await res.json()) as {
+      data: Array<{ id: string }>;
+      pagination: { limit: number; total: number; nextCursor: string | null };
+    };
+
+    expect(res.status).toBe(200);
+    expect(body.data.map((row) => row.id)).toEqual(["r4"]);
+    expect(body.pagination).toEqual({ limit: 2, total: 4, nextCursor: null });
+    expect(h.rating.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ cursor: { id: "r3" }, skip: 1, take: 3 }),
+    );
+  });
+
+  it("caps limit safely and rejects requests over the maximum", async () => {
+    const res = await fetch(`${baseUrl}/api/reputation/${RATEE}/ratings?limit=101`);
+    expect(res.status).toBe(400);
+    expect(h.rating.findMany).not.toHaveBeenCalled();
+  });
+
+  it("returns an empty page for an address with no ratings", async () => {
+    h.rating.findMany.mockResolvedValue([]);
+    h.rating.count.mockResolvedValue(0);
+
+    const res = await fetch(`${baseUrl}/api/reputation/${RATEE}/ratings`);
+    const body = (await res.json()) as Record<string, unknown>;
+
+    expect(res.status).toBe(200);
+    expect(body).toEqual({
+      data: [],
+      pagination: { limit: 20, total: 0, nextCursor: null },
+    });
+  });
+
+  it("selects only public rater and minimal job fields", async () => {
+    h.rating.findMany.mockResolvedValue([
+      {
+        id: "r1",
+        score: 5,
+        comment: null,
+        createdAt: new Date("2026-01-03T00:00:00.000Z"),
+        job: { id: "job_1", title: "Redesign", escrowId: 7n, status: "COMPLETED" },
+        rater: { stellarAddress: RATER },
+      },
+    ]);
+    h.rating.count.mockResolvedValue(1);
+
+    const res = await fetch(`${baseUrl}/api/reputation/${RATEE}/ratings`);
+    const body = (await res.json()) as { data: Array<Record<string, unknown>> };
+    const select = h.rating.findMany.mock.calls[0][0].select;
+
+    expect(Object.keys(select).sort()).toEqual(["comment", "createdAt", "id", "job", "rater", "score"]);
+    expect(select.rater).toEqual({ select: { stellarAddress: true } });
+    expect(select.job).toEqual({
+      select: { id: true, title: true, escrowId: true, status: true },
+    });
+    expect(body.data[0]).not.toHaveProperty("raterId");
+    expect(body.data[0]).not.toHaveProperty("rateeId");
+    expect(body.data[0]).not.toHaveProperty("txHash");
+  });
+});
+
+describe("POST /api/reputation/confirm and /reject (#524)", () => {
+  const txHash = "a".repeat(64);
+
+  beforeEach(() => {
+    h.user.findUnique.mockResolvedValue({
+      id: "user_client",
+      stellarAddress: RATER,
+      sessions: [{ tokenVersion: 0 }],
+    });
+  });
+
+  it("confirms a pending rating when Soroban RPC reports SUCCESS", async () => {
+    h.rating.findUnique.mockResolvedValue({
+      id: "rating_1",
+      jobId: "job_1",
+      raterId: "user_client",
+      status: "PENDING",
+      txHash: null,
+    });
+    h.getTransaction.mockResolvedValue({ status: "SUCCESS", ledger: 9001 });
+    h.rating.update.mockResolvedValue({
+      id: "rating_1",
+      jobId: "job_1",
+      status: "CONFIRMED",
+      txHash,
+      confirmedLedger: 9001,
+    });
+
+    const res = await fetch(`${baseUrl}/api/reputation/confirm`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${await tokenFor(RATER)}`,
+      },
+      body: JSON.stringify({ jobId: "job_1", txHash }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(h.rating.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: "rating_1" },
+        data: expect.objectContaining({
+          status: "CONFIRMED",
+          txHash,
+          confirmedLedger: 9001,
+        }),
+      }),
+    );
+  });
+
+  it("marks rating FAILED when on-chain transaction failed", async () => {
+    h.rating.findUnique.mockResolvedValue({
+      id: "rating_1",
+      jobId: "job_1",
+      raterId: "user_client",
+      status: "PENDING",
+      txHash: null,
+    });
+    h.getTransaction.mockResolvedValue({ status: "FAILED" });
+    h.rating.update.mockResolvedValue({ id: "rating_1", status: "FAILED" });
+
+    const res = await fetch(`${baseUrl}/api/reputation/confirm`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${await tokenFor(RATER)}`,
+      },
+      body: JSON.stringify({ jobId: "job_1", txHash }),
+    });
+
+    expect(res.status).toBe(409);
+    expect(h.rating.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: "rating_1" },
+        data: expect.objectContaining({ status: "FAILED" }),
+      }),
+    );
+  });
+
+  it("records wallet rejection via /reject and rejects comments over 500 chars", async () => {
+    h.rating.findUnique.mockResolvedValue({
+      id: "rating_1",
+      jobId: "job_1",
+      raterId: "user_client",
+      status: "PENDING",
+    });
+    h.rating.update.mockResolvedValue({ id: "rating_1", status: "REJECTED" });
+
+    const rejectRes = await fetch(`${baseUrl}/api/reputation/reject`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${await tokenFor(RATER)}`,
+      },
+      body: JSON.stringify({ jobId: "job_1", status: "REJECTED", reason: "User declined" }),
+    });
+    expect(rejectRes.status).toBe(200);
+
+    h.job.findUnique.mockResolvedValue(jobRow());
+    const longCommentRes = await postRating({
+      jobId: "job_1",
+      rateeAddress: RATEE,
+      score: 5,
+      comment: "x".repeat(501),
+    });
+    expect(longCommentRes.status).toBe(400);
   });
 });

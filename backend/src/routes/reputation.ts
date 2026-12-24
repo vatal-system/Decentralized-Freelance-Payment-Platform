@@ -8,13 +8,15 @@
 
 import { Router } from "express";
 import { z } from "zod";
-import { Contract } from "@stellar/stellar-sdk";
+import { Contract, rpc as SorobanRpc } from "@stellar/stellar-sdk";
 import { Prisma } from "@prisma/client";
 import { config } from "../config";
 import { buildReputationSubmitArgs } from "../lib/scval";
 import { isValidStellarAddress } from "../lib/stellarAddress";
+import { sanitizedTextSchema } from "../lib/sanitizeSchema";
+import { ratingsQuerySchema } from "../lib/schemas";
 import { REPUTATION_ERROR_MESSAGES } from "../lib/contractErrors";
-import { buildTx } from "../lib/soroban";
+import { buildTx, sorobanServer } from "../lib/soroban";
 import { computeWeightedAggregate } from "../lib/reputation";
 import { invalidateFreelancerDirectory } from "../lib/cache";
 import { prisma } from "../db";
@@ -24,12 +26,26 @@ import { AppError } from "../middleware/errorHandler";
 
 export const reputationRouter = Router();
 
+/** Documented maximum length for plain-text rating comments (#524). */
+export const RATING_COMMENT_MAX_LENGTH = 500;
+
 // POST /api/reputation
 export const submitSchema = z.object({
   jobId: z.string(),
   rateeAddress: z.string().refine(isValidStellarAddress, "Invalid Stellar address"),
   score: z.number().int().min(1).max(5),
-  comment: z.string().max(500).optional(),
+  comment: sanitizedTextSchema({ max: RATING_COMMENT_MAX_LENGTH }).optional(),
+});
+
+export const confirmRatingSchema = z.object({
+  jobId: z.string().min(1),
+  txHash: z.string().regex(/^[0-9a-fA-F]{64}$/, "Invalid transaction hash"),
+});
+
+export const rejectRatingSchema = z.object({
+  jobId: z.string().min(1),
+  status: z.enum(["REJECTED", "FAILED"]).default("REJECTED"),
+  reason: sanitizedTextSchema({ max: 300 }).optional(),
 });
 
 reputationRouter.post("/", requireAuth, validate(submitSchema), async (req, res, next) => {
@@ -71,14 +87,13 @@ reputationRouter.post("/", requireAuth, validate(submitSchema), async (req, res,
     const rater = await prisma.user.findUnique({ where: { stellarAddress: raterAddress } });
     if (!ratee || !rater) throw new AppError(404, "User not found");
 
-    // Check for a duplicate rating before building anything.
-    // The off-chain row mirrors the on-chain state; if it already exists the
-    // wallet has already signed and submitted, or a previous attempt persisted
-    // a row that was never submitted.  Either way a second attempt is a 409.
+    // Only a CONFIRMED rating blocks a new submission (#524). A previous
+    // PENDING/FAILED/REJECTED intent (e.g. wallet prompt rejected or failed tx)
+    // can be retried and replaced in place.
     const existingRating = await prisma.rating.findUnique({
       where: { raterId_jobId: { raterId: rater.id, jobId } },
     });
-    if (existingRating) {
+    if (existingRating?.status === "CONFIRMED") {
       throw new AppError(409, "You have already rated this job.");
     }
 
@@ -94,14 +109,38 @@ reputationRouter.post("/", requireAuth, validate(submitSchema), async (req, res,
       { messages: REPUTATION_ERROR_MESSAGES, errorPrefix: "Simulation failed" },
     );
 
-    // Persist off-chain (on-chain record is source of truth; this is for fast reads).
-    // Only create the row after the transaction is successfully built so a row
-    // cannot exist without a valid XDR to submit.
+    // Record/refresh a PENDING rating intent. It is not counted in aggregates
+    // or directory scores until confirmed on-chain via POST /confirm or the
+    // indexer's `rated` event (#524).
     let rating;
     try {
-      rating = await prisma.rating.create({
-        data: { jobId, raterId: rater.id, rateeId: ratee.id, score, comment },
-      });
+      if (existingRating) {
+        rating = await prisma.rating.update({
+          where: { id: existingRating.id },
+          data: {
+            rateeId: ratee.id,
+            score,
+            comment: comment ?? null,
+            status: "PENDING",
+            txHash: null,
+            failureReason: null,
+            confirmedLedger: null,
+            confirmedEventId: null,
+            confirmedAt: null,
+          },
+        });
+      } else {
+        rating = await prisma.rating.create({
+          data: {
+            jobId,
+            raterId: rater.id,
+            rateeId: ratee.id,
+            score,
+            comment: comment ?? null,
+            status: "PENDING",
+          },
+        });
+      }
     } catch (err) {
       // A concurrent duplicate-submit can still hit the unique constraint after
       // the `findUnique` guard above (race condition). Map it to 409 rather than
@@ -115,12 +154,91 @@ reputationRouter.post("/", requireAuth, validate(submitSchema), async (req, res,
       throw err;
     }
 
-    // The directory sorts and displays on the rating rows, so its cached pages
-    // are stale the moment this one is written. The indexer's `rated` event
-    // invalidates them too, but that arrives after the transaction lands.
-    invalidateFreelancerDirectory();
-
     res.status(201).json({ rating, xdr });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/reputation/confirm — verify on-chain tx and activate a pending rating (#524)
+reputationRouter.post("/confirm", requireAuth, validate(confirmRatingSchema), async (req, res, next) => {
+  try {
+    const { jobId, txHash } = req.body as z.infer<typeof confirmRatingSchema>;
+    const raterAddress = res.locals.stellarAddress;
+    const rater = await prisma.user.findUnique({ where: { stellarAddress: raterAddress } });
+    if (!rater) throw new AppError(404, "User not found");
+
+    const existing = await prisma.rating.findUnique({
+      where: { raterId_jobId: { raterId: rater.id, jobId } },
+    });
+    if (!existing) throw new AppError(404, "No pending rating found for this job");
+
+    if (existing.status === "CONFIRMED") {
+      if (existing.txHash === txHash) {
+        res.json({ rating: existing });
+        return;
+      }
+      throw new AppError(409, "You have already rated this job.");
+    }
+
+    const tx = await sorobanServer.getTransaction(txHash);
+    if (tx.status === SorobanRpc.Api.GetTransactionStatus.NOT_FOUND) {
+      throw new AppError(409, "Transaction not found on-chain yet; retry shortly");
+    }
+    if (tx.status !== SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
+      await prisma.rating.update({
+        where: { id: existing.id },
+        data: {
+          status: "FAILED",
+          failureReason: `On-chain transaction status: ${String(tx.status)}`,
+        },
+      });
+      throw new AppError(409, "Rating transaction failed on-chain");
+    }
+
+    const rating = await prisma.rating.update({
+      where: { id: existing.id },
+      data: {
+        status: "CONFIRMED",
+        txHash,
+        confirmedLedger: typeof tx.ledger === "number" ? tx.ledger : null,
+        confirmedAt: new Date(),
+        failureReason: null,
+      },
+    });
+
+    invalidateFreelancerDirectory();
+    res.json({ rating });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/reputation/reject — mark a pending rating intent as rejected/failed (#524)
+reputationRouter.post("/reject", requireAuth, validate(rejectRatingSchema), async (req, res, next) => {
+  try {
+    const { jobId, status, reason } = req.body as z.infer<typeof rejectRatingSchema>;
+    const raterAddress = res.locals.stellarAddress;
+    const rater = await prisma.user.findUnique({ where: { stellarAddress: raterAddress } });
+    if (!rater) throw new AppError(404, "User not found");
+
+    const existing = await prisma.rating.findUnique({
+      where: { raterId_jobId: { raterId: rater.id, jobId } },
+    });
+    if (!existing) throw new AppError(404, "No pending rating found for this job");
+    if (existing.status === "CONFIRMED") {
+      throw new AppError(409, "Cannot reject an already confirmed rating");
+    }
+
+    const rating = await prisma.rating.update({
+      where: { id: existing.id },
+      data: {
+        status,
+        failureReason: reason ?? (status === "REJECTED" ? "Wallet signature rejected" : "Transaction failed"),
+      },
+    });
+
+    res.json({ rating });
   } catch (err) {
     next(err);
   }
@@ -130,20 +248,48 @@ reputationRouter.post("/", requireAuth, validate(submitSchema), async (req, res,
 //
 // The aggregate above answers "how good is this address"; a profile that lets a
 // client judge a freelancer also needs the history behind it (issue #69). One
-// row per rating received, newest first, each joined to the job it came from so
-// the client can open the work it refers to.
+// row per rating received, newest first, each joined to the minimal job summary
+// and the public rater address (issue #450). Cursor pagination (`cursor` +
+// `limit`) keeps older ratings reachable without loading the whole history.
 reputationRouter.get("/:address/ratings", async (req, res, next) => {
   try {
-    const ratings = await prisma.rating.findMany({
-      where: { ratee: { stellarAddress: req.params.address } },
-      include: {
-        job: { select: { id: true, title: true, escrowId: true, status: true } },
-        rater: { select: { stellarAddress: true } },
-      },
-      orderBy: { createdAt: "desc" },
-      take: 100,
+    const parsed = ratingsQuerySchema.safeParse(req.query);
+    if (!parsed.success) {
+      throw new AppError(400, parsed.error.issues.map((issue) => issue.message).join(", "));
+    }
+    const { cursor, limit } = parsed.data;
+
+    const where = {
+      ratee: { stellarAddress: req.params.address },
+      status: "CONFIRMED" as const,
+    };
+
+    const [rows, total] = await Promise.all([
+      prisma.rating.findMany({
+        where,
+        select: {
+          id: true,
+          score: true,
+          comment: true,
+          createdAt: true,
+          job: { select: { id: true, title: true, escrowId: true, status: true } },
+          rater: { select: { stellarAddress: true } },
+        },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: limit + 1,
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      }),
+      prisma.rating.count({ where }),
+    ]);
+
+    const hasMore = rows.length > limit;
+    const data = hasMore ? rows.slice(0, limit) : rows;
+    const nextCursor = hasMore ? data[data.length - 1].id : null;
+
+    res.json({
+      data,
+      pagination: { limit, total, nextCursor },
     });
-    res.json(ratings);
   } catch (err) {
     next(err);
   }
@@ -160,7 +306,10 @@ reputationRouter.get("/:address/ratings", async (req, res, next) => {
 reputationRouter.get("/:address", async (req, res, next) => {
   try {
     const ratings = await prisma.rating.findMany({
-      where: { ratee: { stellarAddress: req.params.address } },
+      where: {
+        ratee: { stellarAddress: req.params.address },
+        status: "CONFIRMED",
+      },
       select: {
         score: true,
         job: { select: { totalAmount: true } },

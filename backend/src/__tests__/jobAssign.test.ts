@@ -95,7 +95,7 @@ describe("PUT /api/jobs/:id/assign", () => {
       ({ where, select }: { where: { stellarAddress: string }; select?: { sessions?: unknown } }) =>
         Promise.resolve(
           select?.sessions
-            ? { id: `auth_${where.stellarAddress}`, sessions: [] }
+            ? { id: `auth_${where.stellarAddress}`, sessions: [{ tokenVersion: 0 }] }
             : null,
         ),
     );
@@ -161,6 +161,8 @@ describe("PUT /api/jobs/:id/assign", () => {
       clientId: "client_user_id",
       client: { stellarAddress: CLIENT },
       freelancerId: null,
+      status: "CREATED",
+      escrowId: null,
     });
     const token = await tokenFor(STRANGER);
 
@@ -178,12 +180,41 @@ describe("PUT /api/jobs/:id/assign", () => {
     expect(body.error.message).toBe("Only the client can assign a freelancer");
   });
 
+  it("returns 409 when the job has been cancelled or funded", async () => {
+    db.job.findUnique.mockResolvedValue({
+      id: "job_1",
+      clientId: "client_user_id",
+      client: { stellarAddress: CLIENT },
+      freelancerId: null,
+      status: "CANCELLED",
+      escrowId: null,
+    });
+    const token = await tokenFor(CLIENT);
+
+    const res = await fetch(`${baseUrl}/api/jobs/job_1/assign`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ freelancerAddress: FREELANCER }),
+    });
+
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as { error: { message: string; code: string } };
+    expect(body.error.message).toBe("Job is not open for assignment");
+    expect(db.job.update).not.toHaveBeenCalled();
+    expect(db.proposal.updateMany).not.toHaveBeenCalled();
+  });
+
   it("returns 400 when the job is already assigned to a freelancer", async () => {
     db.job.findUnique.mockResolvedValue({
       id: "job_1",
       clientId: "client_user_id",
       client: { stellarAddress: CLIENT },
       freelancerId: "existing_freelancer_id",
+      status: "CREATED",
+      escrowId: null,
     });
     const token = await tokenFor(CLIENT);
 
@@ -216,6 +247,8 @@ describe("PUT /api/jobs/:id/assign", () => {
       clientId: "client_user_id",
       client: { stellarAddress: CLIENT },
       freelancerId: null,
+      status: "CREATED",
+      escrowId: null,
     });
     const token = await tokenFor(CLIENT);
 
@@ -242,10 +275,12 @@ describe("PUT /api/jobs/:id/assign", () => {
       clientId: "client_user_id",
       client: { stellarAddress: CLIENT },
       freelancerId: null,
+      status: "CREATED",
+      escrowId: null,
     });
     db.user.findUnique.mockImplementation(
       ({ select }: { select?: { sessions?: unknown } }) =>
-        Promise.resolve(select?.sessions ? { id: "auth_client", sessions: [] } : null),
+        Promise.resolve(select?.sessions ? { id: "auth_client", sessions: [{ tokenVersion: 0 }] } : null),
     );
     const token = await tokenFor(CLIENT);
 
@@ -270,12 +305,14 @@ describe("PUT /api/jobs/:id/assign", () => {
       clientId: "client_user_id",
       client: { stellarAddress: CLIENT },
       freelancerId: null,
+      status: "CREATED",
+      escrowId: null,
     });
     db.user.findUnique.mockImplementation(
       ({ select }: { select?: { sessions?: unknown } }) =>
         Promise.resolve(
           select?.sessions
-            ? { id: "auth_client", sessions: [] }
+            ? { id: "auth_client", sessions: [{ tokenVersion: 0 }] }
             : { id: "freelancer_user_id", stellarAddress: FREELANCER },
         ),
     );
@@ -310,12 +347,14 @@ describe("PUT /api/jobs/:id/assign", () => {
       clientId: "client_user_id",
       client: { stellarAddress: CLIENT },
       freelancerId: null,
+      status: "CREATED",
+      escrowId: null,
     });
     db.user.findUnique.mockImplementation(
       ({ select }: { select?: { sessions?: unknown } }) =>
         Promise.resolve(
           select?.sessions
-            ? { id: "auth_client", sessions: [] }
+            ? { id: "auth_client", sessions: [{ tokenVersion: 0 }] }
             : { id: "freelancer_user_id", stellarAddress: FREELANCER },
         ),
     );
@@ -339,12 +378,14 @@ describe("PUT /api/jobs/:id/assign", () => {
       clientId: "client_user_id",
       client: { stellarAddress: CLIENT },
       freelancerId: null,
+      status: "CREATED",
+      escrowId: null,
     });
     db.user.findUnique.mockImplementation(
       ({ select }: { select?: { sessions?: unknown } }) =>
         Promise.resolve(
           select?.sessions
-            ? { id: "auth_client", sessions: [] }
+            ? { id: "auth_client", sessions: [{ tokenVersion: 0 }] }
             : { id: "freelancer_user_id", stellarAddress: FREELANCER },
         ),
     );

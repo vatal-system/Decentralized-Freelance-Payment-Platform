@@ -11,7 +11,9 @@
 //! - A panel of arbitrators is set once via `init`; every member must authorize
 //!   `init`, so the role cannot be sniped by a front-runner. Resolutions need
 //!   `threshold`-of-`panel` approvals.
-//! - The admin can upgrade the contract bytecode in place with `set_code`; the
+//! - Upgrading the bytecode is two-step and timelocked: `set_code` stages the new
+//!   WASM hash, `apply_code_upgrade` switches to it after
+//!   [`CODE_UPGRADE_TIMELOCK_SECONDS`], and `cancel_code_upgrade` drops it. The
 //!   contract address, disputes and panel are preserved.
 //! - After `init` the panel is managed by the admin alone: `add_arbitrator` and
 //!   `remove_arbitrator` change one seat at a time, and `set_panel` replaces the
@@ -50,6 +52,14 @@ use soroban_sdk::{
 const DAY_IN_LEDGERS: u32 = 17_280;
 const TTL_THRESHOLD: u32 = 30 * DAY_IN_LEDGERS;
 const TTL_EXTEND_TO: u32 = 90 * DAY_IN_LEDGERS;
+
+/// Seconds a proposed bytecode upgrade must wait before it can be applied. Gives
+/// users time to notice it on-chain, and the admin time to cancel a mistaken or
+/// unauthorised proposal. Matches the escrow contract's timelock.
+pub const CODE_UPGRADE_TIMELOCK_SECONDS: u64 = 2 * 24 * 60 * 60;
+
+/// Longest `reason` that `raise` accepts, in bytes. The backend uses the same cap.
+pub const MAX_DISPUTE_REASON_LENGTH: u32 = 1_000;
 
 // ---------------------------------------------------------------------------
 // Data types
@@ -104,6 +114,21 @@ pub enum DataKey {
     /// share an id: the same `escrow_id` on a different escrow contract (a
     /// redeploy, or a second instance) is an unrelated escrow.
     EscrowDispute(Address, u64),
+    /// The only address `init` accepts as admin, set by the constructor.
+    ExpectedAdmin,
+    /// Address a pending admin transfer is waiting on.
+    PendingAdmin,
+    /// A proposed bytecode upgrade and the timestamp it becomes applicable.
+    PendingCodeUpgrade,
+}
+
+/// A queued bytecode upgrade awaiting its timelock.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingCodeUpgrade {
+    pub new_wasm_hash: BytesN<32>,
+    /// Unix timestamp at (or after) which the upgrade may be applied.
+    pub effective_at: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -117,6 +142,7 @@ pub struct Raised {
     pub escrow_id: u64,
     pub dispute_id: u64,
     pub raised_by: Address,
+    pub reason: String,
 }
 
 #[contractevent]
@@ -124,7 +150,14 @@ pub struct Raised {
 pub struct Approved {
     #[topic]
     pub dispute_id: u64,
+    /// Escrow the dispute belongs to, so the vote can be attached to job history.
+    pub escrow_id: u64,
     pub arbitrator: Address,
+    /// Panel version the vote was cast under; older versions become invalid
+    /// after a panel rotation.
+    pub panel_version: u32,
+    pub client_share: i128,
+    pub freelancer_share: i128,
 }
 
 #[contractevent]
@@ -169,6 +202,81 @@ pub struct ArbitratorRemoved {
     pub panel_size: u32,
 }
 
+/// Admin proposed a bytecode upgrade; it takes effect only after the timelock,
+/// via `apply_code_upgrade` (see `docs/EVENTS.md`).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CodeUpgradeProposed {
+    #[topic]
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
+    pub effective_at: u64,
+}
+
+/// Admin cancelled a pending bytecode upgrade (see `docs/EVENTS.md`).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CodeUpgradeCancelled {
+    #[topic]
+    pub admin: Address,
+    pub cancelled_wasm_hash: BytesN<32>,
+}
+
+/// Admin proposed a new admin; it takes effect only once the proposed address
+/// accepts (see `docs/EVENTS.md`).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferProposed {
+    #[topic]
+    pub admin: Address,
+    pub pending_admin: Address,
+}
+
+/// The proposed admin accepted and took over from the old admin.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferAccepted {
+    #[topic]
+    pub old_admin: Address,
+    pub new_admin: Address,
+}
+
+/// Admin cancelled a pending admin transfer.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferCancelled {
+    #[topic]
+    pub admin: Address,
+    pub pending_admin: Address,
+}
+
+/// Admin paused dispute operations.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Paused {
+    #[topic]
+    pub admin: Address,
+}
+
+/// Admin resumed dispute operations.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Unpaused {
+    #[topic]
+    pub admin: Address,
+}
+
+/// Admin replaced the whole panel and threshold with `set_panel`.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PanelUpdated {
+    #[topic]
+    pub admin: Address,
+    pub panel_size: u32,
+    pub threshold: u32,
+    pub panel_version: u32,
+}
+
 /// Admin upgraded the contract bytecode in place (see `docs/EVENTS.md`).
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -202,6 +310,14 @@ pub enum DisputeError {
     Paused = 14,
     ArbitratorExists = 15,
     ArbitratorNotFound = 16,
+    InvalidShares = 17,
+    InvalidReason = 18,
+    /// There is no staged bytecode upgrade to apply or cancel.
+    NoPendingCodeUpgrade = 19,
+    /// The bytecode upgrade timelock has not elapsed yet.
+    CodeUpgradeTimelockActive = 20,
+    /// There is no pending admin transfer to accept or cancel.
+    NoPendingAdmin = 21,
 }
 
 // ---------------------------------------------------------------------------
@@ -213,6 +329,14 @@ pub struct DisputeContract;
 
 #[contractimpl]
 impl DisputeContract {
+    /// Runs inside the deploy transaction and records who may call `init`, so
+    /// nobody else can claim a freshly deployed contract in between.
+    pub fn __constructor(env: Env, admin: Address) {
+        env.storage()
+            .instance()
+            .set(&DataKey::ExpectedAdmin, &admin);
+    }
+
     /// One-time initialisation: set the admin, arbitrator panel and threshold.
     ///
     /// Every panel member must authorize, so a third party cannot take over the
@@ -226,6 +350,10 @@ impl DisputeContract {
         admin.require_auth();
         if env.storage().instance().has(&DataKey::Arbitrators) {
             return Err(DisputeError::AlreadyInitialized);
+        }
+        let expected: Option<Address> = env.storage().instance().get(&DataKey::ExpectedAdmin);
+        if expected != Some(admin.clone()) {
+            return Err(DisputeError::Unauthorized);
         }
         Self::validate_panel(&env, &arbitrators, threshold)?;
         for arbitrator in arbitrators.iter() {
@@ -253,7 +381,7 @@ impl DisputeContract {
         arbitrators: Vec<Address>,
         threshold: u32,
     ) -> Result<(), DisputeError> {
-        let admin = Self::admin(&env)?;
+        let admin = Self::stored_admin(&env)?;
         admin.require_auth();
         Self::validate_panel(&env, &arbitrators, threshold)?;
 
@@ -273,6 +401,14 @@ impl DisputeContract {
             .instance()
             .set(&DataKey::PanelVersion, &next_version);
         Self::extend_instance(&env);
+
+        PanelUpdated {
+            admin,
+            panel_size: arbitrators.len(),
+            threshold,
+            panel_version: next_version,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -282,7 +418,7 @@ impl DisputeContract {
     /// The threshold is unchanged and votes already cast stay valid, so a panel
     /// can grow while disputes are under review.
     pub fn add_arbitrator(env: Env, arbitrator: Address) -> Result<(), DisputeError> {
-        let admin = Self::admin(&env)?;
+        let admin = Self::stored_admin(&env)?;
         admin.require_auth();
         let mut panel: Vec<Address> = env
             .storage()
@@ -316,7 +452,7 @@ impl DisputeContract {
     /// compromised key cannot leave a lingering vote behind). Remaining members
     /// re-approve.
     pub fn remove_arbitrator(env: Env, arbitrator: Address) -> Result<(), DisputeError> {
-        let admin = Self::admin(&env)?;
+        let admin = Self::stored_admin(&env)?;
         admin.require_auth();
         let panel: Vec<Address> = env
             .storage()
@@ -372,7 +508,7 @@ impl DisputeContract {
 
     /// Change the approval threshold. Admin only.
     pub fn set_threshold(env: Env, threshold: u32) -> Result<(), DisputeError> {
-        let admin = Self::admin(&env)?;
+        let admin = Self::stored_admin(&env)?;
         admin.require_auth();
         let arbitrators: Vec<Address> = env
             .storage()
@@ -401,22 +537,182 @@ impl DisputeContract {
         Ok(())
     }
 
-    /// Upgrade the contract to a new WASM binary. Admin only.
+    /// Step 1 of a two-step upgrade: stage new WASM bytecode. Admin only.
+    ///
+    /// Nothing changes yet. The upgrade can be applied with
+    /// [`apply_code_upgrade`] once [`CODE_UPGRADE_TIMELOCK_SECONDS`] have
+    /// passed, and cancelled any time before then with [`cancel_code_upgrade`].
+    /// Proposing again replaces any pending proposal and restarts the timelock.
     ///
     /// `new_wasm_hash` must be the hash of bytecode already installed on the
-    /// network (`stellar contract install`); the host traps if it is unknown. The
-    /// contract address and all storage (disputes, panel, votes) are kept. The
-    /// new code takes effect from the next invocation, not within this call.
+    /// network (`stellar contract install`); the host traps on apply if it is
+    /// unknown. Emits `CodeUpgradeProposed`; [`pending_code_upgrade`] reads it back.
     pub fn set_code(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), DisputeError> {
-        let admin = Self::admin(&env)?;
+        let admin = Self::stored_admin(&env)?;
         admin.require_auth();
+        let effective_at = env
+            .ledger()
+            .timestamp()
+            .checked_add(CODE_UPGRADE_TIMELOCK_SECONDS)
+            .ok_or(DisputeError::Overflow)?;
+        env.storage().instance().set(
+            &DataKey::PendingCodeUpgrade,
+            &PendingCodeUpgrade {
+                new_wasm_hash: new_wasm_hash.clone(),
+                effective_at,
+            },
+        );
+        Self::extend_instance(&env);
+
+        CodeUpgradeProposed {
+            admin,
+            new_wasm_hash,
+            effective_at,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Step 2 of a two-step upgrade: switch to the staged bytecode once the
+    /// timelock has elapsed. Admin only.
+    ///
+    /// The contract address and all storage (disputes, panel, votes) are kept.
+    /// The new code takes effect from the next invocation, not within this call.
+    /// Fails with `NoPendingCodeUpgrade` when nothing is staged and with
+    /// `CodeUpgradeTimelockActive` before `effective_at`.
+    pub fn apply_code_upgrade(env: Env) -> Result<(), DisputeError> {
+        let admin = Self::stored_admin(&env)?;
+        admin.require_auth();
+        let pending: PendingCodeUpgrade = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingCodeUpgrade)
+            .ok_or(DisputeError::NoPendingCodeUpgrade)?;
+        if env.ledger().timestamp() < pending.effective_at {
+            return Err(DisputeError::CodeUpgradeTimelockActive);
+        }
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingCodeUpgrade);
         env.deployer()
-            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash.clone()));
+            .update_current_contract(ContractExecutable::Wasm(pending.new_wasm_hash.clone()));
         Self::extend_instance(&env);
 
         CodeUpdated {
             admin,
-            new_wasm_hash,
+            new_wasm_hash: pending.new_wasm_hash,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Cancel a pending bytecode upgrade. Admin only.
+    pub fn cancel_code_upgrade(env: Env) -> Result<(), DisputeError> {
+        let admin = Self::stored_admin(&env)?;
+        admin.require_auth();
+        let pending: PendingCodeUpgrade = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingCodeUpgrade)
+            .ok_or(DisputeError::NoPendingCodeUpgrade)?;
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingCodeUpgrade);
+        Self::extend_instance(&env);
+
+        CodeUpgradeCancelled {
+            admin,
+            cancelled_wasm_hash: pending.new_wasm_hash,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Read the pending bytecode upgrade, if any (view).
+    pub fn pending_code_upgrade(env: Env) -> Option<PendingCodeUpgrade> {
+        env.storage().instance().get(&DataKey::PendingCodeUpgrade)
+    }
+
+    /// Current admin (view). Fails on an uninitialized instance.
+    pub fn admin(env: Env) -> Result<Address, DisputeError> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(DisputeError::NotInitialized)
+    }
+
+    /// Address a pending admin transfer is waiting on, if any (view).
+    pub fn pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    /// Step 1 of a two-step admin transfer: propose a new admin. Current admin
+    /// only. Proposing again replaces any earlier pending address.
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), DisputeError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(DisputeError::NotInitialized)?;
+        admin.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+        Self::extend_instance(&env);
+
+        AdminTransferProposed {
+            admin,
+            pending_admin: new_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Step 2: the proposed admin accepts and becomes the admin. The old admin
+    /// loses its privileges immediately.
+    pub fn accept_admin(env: Env) -> Result<(), DisputeError> {
+        let old_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(DisputeError::NotInitialized)?;
+        let new_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(DisputeError::NoPendingAdmin)?;
+        new_admin.require_auth();
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        Self::extend_instance(&env);
+
+        AdminTransferAccepted {
+            old_admin,
+            new_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Cancel a pending admin transfer. Current admin only.
+    pub fn cancel_admin_transfer(env: Env) -> Result<(), DisputeError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(DisputeError::NotInitialized)?;
+        admin.require_auth();
+        let pending_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(DisputeError::NoPendingAdmin)?;
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        Self::extend_instance(&env);
+
+        AdminTransferCancelled {
+            admin,
+            pending_admin,
         }
         .publish(&env);
         Ok(())
@@ -432,6 +728,8 @@ impl DisputeContract {
         admin.require_auth();
         env.storage().instance().set(&DataKey::Paused, &true);
         Self::extend_instance(&env);
+
+        Paused { admin }.publish(&env);
         Ok(())
     }
 
@@ -444,6 +742,8 @@ impl DisputeContract {
         admin.require_auth();
         env.storage().instance().set(&DataKey::Paused, &false);
         Self::extend_instance(&env);
+
+        Unpaused { admin }.publish(&env);
         Ok(())
     }
 
@@ -457,7 +757,8 @@ impl DisputeContract {
     /// Raise a dispute for a frozen escrow.
     ///
     /// Verifies against the escrow contract that the escrow is `Disputed` and the
-    /// caller is a participant. Returns the dispute ID.
+    /// caller is a participant. The escrow must also report this contract as its
+    /// dispute contract, otherwise `EscrowRejected`. Returns the dispute ID.
     pub fn raise(
         env: Env,
         escrow_id: u64,
@@ -467,16 +768,14 @@ impl DisputeContract {
     ) -> Result<u64, DisputeError> {
         Self::require_not_paused(&env)?;
         raised_by.require_auth();
+        Self::validate_reason(&reason)?;
 
         // Scope the duplicate guard by the escrow contract as well as the id.
         // Keying on `escrow_id` alone permanently blocked the same id on any
         // other escrow contract (a redeploy pointed at this dispute contract, or
         // a staging instance) as `AlreadyRaised` — nothing ever clears the key.
-        if env
-            .storage()
-            .persistent()
-            .has(&DataKey::EscrowDispute(escrow_contract.clone(), escrow_id))
-        {
+        let escrow_key = DataKey::EscrowDispute(escrow_contract.clone(), escrow_id);
+        if env.storage().persistent().has(&escrow_key) {
             return Err(DisputeError::AlreadyRaised);
         }
 
@@ -487,6 +786,15 @@ impl DisputeContract {
             .try_get(&escrow_id)
             .map_err(|_| DisputeError::EscrowNotFound)?
             .map_err(|_| DisputeError::EscrowNotFound)?;
+        // The escrow has to name this contract as its resolver. Otherwise any
+        // contract that reports a `Disputed` escrow could fill dispute storage.
+        let resolver: Address = EscrowClient::new(&env, &escrow_contract)
+            .try_dispute_contract()
+            .map_err(|_| DisputeError::EscrowRejected)?
+            .map_err(|_| DisputeError::EscrowRejected)?;
+        if resolver != env.current_contract_address() {
+            return Err(DisputeError::EscrowRejected);
+        }
         if escrow.status != EscrowStatus::Disputed {
             return Err(DisputeError::EscrowNotDisputed);
         }
@@ -513,7 +821,6 @@ impl DisputeContract {
             freelancer_share: 0,
         };
         Self::save(&env, id, &dispute);
-        let escrow_key = DataKey::EscrowDispute(escrow_contract, escrow_id);
         env.storage().persistent().set(&escrow_key, &id);
         env.storage()
             .persistent()
@@ -523,9 +830,54 @@ impl DisputeContract {
             escrow_id,
             dispute_id: id,
             raised_by: dispute.raised_by.clone(),
+            reason: dispute.reason.clone(),
         }
         .publish(&env);
         Ok(id)
+    }
+
+    /// Not empty, not only ASCII whitespace, and within the length cap.
+    fn validate_reason(reason: &String) -> Result<(), DisputeError> {
+        let len = reason.len();
+        if len == 0 || len > MAX_DISPUTE_REASON_LENGTH {
+            return Err(DisputeError::InvalidReason);
+        }
+        let mut buf = [0u8; MAX_DISPUTE_REASON_LENGTH as usize];
+        let bytes = &mut buf[..len as usize];
+        reason.copy_into_slice(bytes);
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Err(DisputeError::InvalidReason);
+        }
+        Ok(())
+    }
+
+    /// The split has to pay out exactly what the escrow still holds.
+    fn require_exact_split(
+        env: &Env,
+        dispute: &DisputeData,
+        client_share: i128,
+        freelancer_share: i128,
+    ) -> Result<(), DisputeError> {
+        let escrow: EscrowData = EscrowClient::new(env, &dispute.escrow_contract)
+            .try_get(&dispute.escrow_id)
+            .map_err(|_| DisputeError::EscrowNotFound)?
+            .map_err(|_| DisputeError::EscrowNotFound)?;
+
+        let mut remaining: i128 = 0;
+        for milestone in escrow.milestones.iter() {
+            remaining = milestone
+                .amount
+                .checked_sub(milestone.released_amount)
+                .and_then(|unpaid| remaining.checked_add(unpaid))
+                .ok_or(DisputeError::Overflow)?;
+        }
+        let total = client_share
+            .checked_add(freelancer_share)
+            .ok_or(DisputeError::Overflow)?;
+        if total != remaining {
+            return Err(DisputeError::InvalidShares);
+        }
+        Ok(())
     }
 
     /// A panel member approves a specific split for a raised dispute.
@@ -551,7 +903,7 @@ impl DisputeContract {
             return Err(DisputeError::Unauthorized);
         }
         if client_share < 0 || freelancer_share < 0 {
-            return Err(DisputeError::EscrowRejected);
+            return Err(DisputeError::InvalidShares);
         }
         let panel_version: u32 = env
             .storage()
@@ -563,8 +915,11 @@ impl DisputeContract {
         if dispute.status != DisputeStatus::Raised && dispute.status != DisputeStatus::UnderReview {
             return Err(DisputeError::InvalidStatus);
         }
+        Self::require_escrow_disputed(&env, &dispute)?;
 
         let key = DataKey::Approval(dispute_id, panel_version, arbitrator.clone());
+        // Checked before any write, so a bad split can't gather votes.
+        Self::require_exact_split(&env, &dispute, client_share, freelancer_share)?;
         env.storage().persistent().set(
             &key,
             &Proposal {
@@ -581,11 +936,19 @@ impl DisputeContract {
         if dispute.status == DisputeStatus::Raised {
             dispute.status = DisputeStatus::UnderReview;
             Self::save(&env, dispute_id, &dispute);
+        } else {
+            // `load` refreshed the dispute entry; keep the instance TTL fresh too
+            // because no `save` runs for later approvals.
+            Self::extend_instance(&env);
         }
 
         Approved {
             dispute_id,
+            escrow_id: dispute.escrow_id,
             arbitrator,
+            panel_version,
+            client_share,
+            freelancer_share,
         }
         .publish(&env);
         Ok(())
@@ -624,6 +987,7 @@ impl DisputeContract {
         if dispute.status != DisputeStatus::Raised && dispute.status != DisputeStatus::UnderReview {
             return Err(DisputeError::InvalidStatus);
         }
+        Self::require_escrow_disputed(&env, &dispute)?;
 
         // Count panel approvals that match the proposed split exactly.
         let mut approvals: u32 = 0;
@@ -631,6 +995,11 @@ impl DisputeContract {
             let key = DataKey::Approval(dispute_id, panel_version, arbitrator);
             let approval: Option<Proposal> = env.storage().persistent().get(&key);
             if let Some(p) = approval {
+                // The vote is still being counted, so keep it live until a
+                // decision lands instead of letting a near-expiry vote vanish.
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
                 if p.client_share == client_share && p.freelancer_share == freelancer_share {
                     approvals += 1;
                 }
@@ -677,10 +1046,19 @@ impl DisputeContract {
         escrow_contract: Address,
         escrow_id: u64,
     ) -> Result<u64, DisputeError> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::EscrowDispute(escrow_contract, escrow_id))
-            .ok_or(DisputeError::NotFound)
+        let key = DataKey::EscrowDispute(escrow_contract, escrow_id);
+        let id: Option<u64> = env.storage().persistent().get(&key);
+        match id {
+            Some(id) => {
+                // Refresh the lookup entry on read so a frequently queried
+                // dispute does not silently archive and reappear as NotFound.
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+                Ok(id)
+            }
+            None => Err(DisputeError::NotFound),
+        }
     }
 
     /// Read the arbitrator panel (view).
@@ -699,11 +1077,33 @@ impl DisputeContract {
             .ok_or(DisputeError::NotInitialized)
     }
 
+    /// Read the current panel version (view). Incremented by `set_panel` and
+    /// `remove_arbitrator`; approvals are scoped to the version they were cast
+    /// under, so clients use this to tell active votes from stale ones.
+    pub fn panel_version(env: Env) -> Result<u32, DisputeError> {
+        if !env.storage().instance().has(&DataKey::Arbitrators) {
+            return Err(DisputeError::NotInitialized);
+        }
+        Ok(env
+            .storage()
+            .instance()
+            .get(&DataKey::PanelVersion)
+            .unwrap_or(0))
+    }
+
+    /// Read the configured admin address (view).
+    pub fn get_admin(env: Env) -> Result<Address, DisputeError> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(DisputeError::NotInitialized)
+    }
+
     // -----------------------------------------------------------------------
     // Internal helpers
     // -----------------------------------------------------------------------
 
-    fn admin(env: &Env) -> Result<Address, DisputeError> {
+    fn stored_admin(env: &Env) -> Result<Address, DisputeError> {
         env.storage()
             .instance()
             .get(&DataKey::Admin)
@@ -727,6 +1127,19 @@ impl DisputeContract {
                 return Err(DisputeError::InvalidPanel);
             }
             unique.push_back(arbitrator);
+        }
+        Ok(())
+    }
+
+    /// The escrow can leave `Disputed` on its own (timeout refund), which makes
+    /// the dispute moot.
+    fn require_escrow_disputed(env: &Env, dispute: &DisputeData) -> Result<(), DisputeError> {
+        let escrow: EscrowData = EscrowClient::new(env, &dispute.escrow_contract)
+            .try_get(&dispute.escrow_id)
+            .map_err(|_| DisputeError::EscrowNotFound)?
+            .map_err(|_| DisputeError::EscrowNotFound)?;
+        if escrow.status != EscrowStatus::Disputed {
+            return Err(DisputeError::EscrowNotDisputed);
         }
         Ok(())
     }
@@ -773,3 +1186,12 @@ impl DisputeContract {
 
 #[cfg(test)]
 mod test;
+
+#[cfg(test)]
+mod code_upgrade_test;
+
+#[cfg(test)]
+mod escrow_check_test;
+
+#[cfg(test)]
+mod admin_events_test;

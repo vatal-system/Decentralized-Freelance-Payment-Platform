@@ -143,7 +143,9 @@ Created ──cancel──► Cancelled (nothing was funded)
                  │
                  ├──open_dispute──► Disputed ──resolve──► Completed
                  │                     └──(past dispute deadline)──► Refunded
-                 └──(past expiry)──► Refunded
+                 ├──(past expiry)──────────────────────────────────► Refunded
+                 └──reclaim_milestone──► (still Active) or Refunded
+                                          once every milestone is settled
 ```
 
 Details of the dispute panel and timelock are in
@@ -157,25 +159,36 @@ Details of the dispute panel and timelock are in
 | escrow | `set_dispute_contract(dispute_contract)` | admin-only; proposes a dispute-contract rotation (2-day timelock) |
 | escrow | `apply_dispute_contract()` | admin-only; applies the pending rotation after the timelock |
 | escrow | `cancel_dispute_contract_change()` | admin-only; cancels the pending rotation |
-| escrow | `set_dispute_timeout(timeout_seconds)` | admin-only; sets the positive timeout used by future disputes |
+| escrow | `set_dispute_timeout(timeout_seconds)` | admin-only; sets the timeout (1 second to 365 days) used by future disputes |
+| escrow | `set_dispute_bond(bond_amount)` | admin-only; refundable bond in token base units (0 disables, default 0) |
+| escrow | `set_max_active_disputes(limit)` | admin-only; per-address concurrent open-dispute limit (0 disables, default 5) |
+| escrow, dispute | `set_code(new_wasm_hash)` / `apply_code_upgrade()` / `cancel_code_upgrade()` | admin-only; two-step upgrade, `apply_code_upgrade` is allowed two days after `set_code` |
+| escrow | `set_allowed_token(token, allowed)` | admin-only; token allowlist, enforced by `create` and `fund` once the first token is listed |
+| escrow | `forfeit_dispute_bond(escrow_id, recipient)` | admin-only; forfeits a `Disputed` escrow's bond to `recipient` (frivolous dispute) |
 | escrow | `create(client, freelancer, token, milestones, expiry)` | validates amounts/expiry; returns id |
 | escrow | `update_milestones(escrow_id, milestones)` | client-only, while still `Created` (before funding); re-validates and recomputes the total |
 | escrow | `cancel(escrow_id)` | client-only, while still `Created`; closes the escrow as `Cancelled` and emits a `cancelled` event |
 | escrow | `fund(escrow_id)` | client deposits the total before the expiry timestamp |
 | escrow | `release_milestone(escrow_id, milestone_index)` | client-only; completes the job on the last one |
 | escrow | `release_partial(escrow_id, milestone_index, amount)` | client-only; pays part of a milestone and tracks `released_amount` |
-| escrow | `open_dispute(escrow_id, initiator)` | either party; freezes the escrow and starts the dispute timelock |
-| escrow | `resolve(escrow_id, client_share, freelancer_share)` | **dispute contract only**; shares must sum to the funds held |
+| escrow | `open_dispute(escrow_id, initiator)` | either party; checks the active-dispute limit, collects the refundable bond, freezes the escrow, and starts the dispute timelock |
+| escrow | `resolve(escrow_id, client_share, freelancer_share)` | **dispute contract only**; shares must sum to the funds held; returns the recorded bond |
 | escrow | `reclaim_expired(escrow_id)` | client-only refund of the unreleased remainder after expiry; earlier releases are not clawed back |
+| escrow | `reclaim_milestone(escrow_id, milestone_index)` | client-only refund of one overdue milestone's unreleased remainder once that milestone's own `deadline` passes; closes the escrow as `Refunded` when nothing is left outstanding |
+| escrow | `refunded_amount(escrow_id, milestone_index)` | view; amount of a milestone returned to the client, so refunds are told apart from freelancer payments |
 | escrow | `reclaim_after_dispute_timeout(escrow_id)` | client refund from `Disputed` once the dispute deadline passes |
-| escrow | `get(escrow_id)` / `dispute_contract()` / `dispute_deadline(escrow_id)` | views |
+| escrow | `claim_stalled_dispute(escrow_id)` | freelancer only; 7 days after the dispute deadline, splits the held funds equally |
+| escrow | `get(escrow_id)` / `dispute_contract()` / `dispute_deadline(escrow_id)` / `dispute_bond()` / `max_active_disputes()` / `active_dispute_count(address)` / `get_dispute_bond(escrow_id)` | views |
 | dispute | `init(arbitrators, threshold)` | one-time; unique panel addresses, valid threshold, every panel member authorizes |
 | dispute | `raise(escrow_id, escrow_contract, raised_by, reason)` | verifies escrow is Disputed and caller is a party |
 | dispute | `approve(dispute_id, arbitrator, client_share, freelancer_share)` | panel-only; records an approval of a specific split |
 | dispute | `arbitrate(dispute_id, client_share, freelancer_share)` | needs `threshold` matching approvals; cross-calls `escrow.resolve` |
-| dispute | `get(dispute_id)` / `dispute_for(escrow_contract, escrow_id)` / `arbitrators()` / `threshold()` | views |
+| dispute | `set_threshold(threshold)` / `set_panel(arbitrators, threshold)` / `add_arbitrator(arbitrator)` / `remove_arbitrator(arbitrator)` | admin-only panel management; `set_panel` and `remove_arbitrator` bump `panel_version()` |
+| dispute | `get(dispute_id)` / `dispute_for(escrow_contract, escrow_id)` / `arbitrators()` / `threshold()` / `panel_version()` | views |
 | reputation | `init(admin, escrow_contract)` | one-time |
 | reputation | `set_escrow_contract(escrow_contract)` | admin-only; rotates the trusted escrow contract |
+| reputation | `set_code(new_wasm_hash)` | admin-only; upgrades the bytecode in place |
+| reputation | `pause()` / `unpause()` / `is_paused()` | admin-only; pausing blocks `submit` with `Paused`, reads keep working |
 | reputation | `submit(rater, ratee, escrow_id, score)` | verified against escrow; 1–5 |
 | reputation | `get_aggregate(address)` / `get_rating(rater, escrow_id)` | views; aggregate is amount-weighted (see `docs/REPUTATION.md`) |
 
@@ -426,8 +439,10 @@ Two findings are documented rather than silenced, each with a way out:
 
 - `contracts/.cargo/audit.toml` ignores RUSTSEC-2026-0387 (timing variability
   in crypto-bigint 0.5.5, reachable only through soroban-env-host; no patched
-  0.5.x exists). Delete the entry when the workspace moves to soroban-sdk 30,
-  which pulls crypto-bigint 0.7.
+  0.5.x exists) and RUSTSEC-2026-0620 (AVX-512 arithmetic bug in
+  curve25519-dalek 4.1.3, reachable only through soroban-env-host; the fixed
+  5.1.0 needs ed25519-dalek 3.x). Delete both entries when the workspace moves
+  to soroban-sdk 30, which pulls crypto-bigint 0.7 and the newer dalek stack.
 - The backend and frontend manifests force `toml` to 5.0.1 with an npm
   `overrides` entry. `@stellar/stellar-sdk` 12 still declares `toml@^3.0.0`, and
   that line carries a prototype-pollution advisory. Drop the override once the

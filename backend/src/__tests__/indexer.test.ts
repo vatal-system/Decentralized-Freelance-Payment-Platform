@@ -20,8 +20,11 @@ import {
   handleFunded,
   handleDisputeOpened,
   handleMilestoneReleased,
+  handleMilestoneReclaimed,
+  handleCancelled,
   handleRaised,
   handleRefunded,
+  handleApproved,
   processContractEvents,
   restoreDeadLetterEvent,
   resolveStartLedger,
@@ -249,17 +252,35 @@ describe("chain event history (#72)", () => {
     expect(buildChainEvent(created, "created", eventFields(created))?.amount).toBeNull();
   });
 
-  it("skips an event that belongs to no escrow", () => {
-    // `approved` carries a dispute id in its topic and no escrow id, so there is
-    // nothing to attach the row to.
+  it("records the escrow and combined shares for an approved event (#519)", () => {
     const approved = makeEvent(
       "approved",
-      { arbitrator: Address.fromString(Keypair.random().publicKey()).toScVal() },
+      {
+        escrow_id: nativeToScVal(7n, { type: "u64" }),
+        arbitrator: Address.fromString(Keypair.random().publicKey()).toScVal(),
+        panel_version: nativeToScVal(2, { type: "u32" }),
+        client_share: nativeToScVal(500_000n, { type: "i128" }),
+        freelancer_share: nativeToScVal(1_500_000n, { type: "i128" }),
+      },
       10,
       [nativeToScVal(3n, { type: "u64" })],
     );
 
-    expect(buildChainEvent(approved, "approved", eventFields(approved))).toBeNull();
+    const row = buildChainEvent(approved, "approved", eventFields(approved));
+    expect(row).toMatchObject({ escrowId: 7n, action: "approved", amount: "2000000" });
+  });
+
+  it("skips an event that belongs to no escrow", () => {
+    const event = makeTopicEvent("milestones_updated", 7n, {
+      count: nativeToScVal(2, { type: "u32" }),
+    });
+    const { topic: _topic, ...withoutTopic } = event;
+    const noEscrow: ContractEventLike = {
+      ...withoutTopic,
+      topic: [xdr.ScVal.scvSymbol("milestones_updated")],
+    };
+
+    expect(buildChainEvent(noEscrow, "milestones_updated", eventFields(noEscrow))).toBeNull();
   });
 
   it("composes a key for an event RPC gave no id, so a replayed batch is stable", () => {
@@ -277,6 +298,77 @@ describe("chain event history (#72)", () => {
 
     expect(first?.id).toBe("5-funded-7");
     expect(second?.id).toBe(first?.id);
+  });
+
+  it("persists dispute-scoped approved events without escrow_id (#530)", () => {
+    const approved: ContractEventLike = {
+      ...makeTopicEvent(
+        "approved",
+        99n,
+        {
+          arbitrator: Address.fromString(Keypair.random().publicKey()).toScVal(),
+          client_share: nativeToScVal(1_500_000n, { type: "i128" }),
+          freelancer_share: nativeToScVal(500_000n, { type: "i128" }),
+          approval_count: nativeToScVal(1, { type: "u32" }),
+        },
+        88,
+      ),
+      id: "evt-approved-99",
+      txHash: "b".repeat(64),
+    };
+
+    const row = buildChainEvent(approved, "approved", eventFields(approved));
+    expect(row).toMatchObject({
+      id: "evt-approved-99",
+      escrowId: null,
+      disputeId: 99n,
+      action: "approved",
+      amount: "2000000",
+      txHash: "b".repeat(64),
+      ledger: 88,
+    });
+    expect(row?.payload).toMatchObject({
+      dispute_id: "99",
+      client_share: "1500000",
+      freelancer_share: "500000",
+    });
+  });
+
+  it("persists governance and configuration events with contractId and payload (#530)", () => {
+    const admin = Keypair.random().publicKey();
+    const thresholdEvt: ContractEventLike = {
+      id: "evt-thresh-1",
+      ledger: 105,
+      contractId: "CDISPUTECONTRACT",
+      eventIndex: 2,
+      txHash: "c".repeat(64),
+      topic: [
+        xdr.ScVal.scvSymbol("threshold_updated"),
+        Address.fromString(admin).toScVal(),
+      ],
+      value: mapVal({
+        threshold: nativeToScVal(2, { type: "u32" }),
+        panel_version: nativeToScVal(3, { type: "u32" }),
+      }),
+    };
+
+    const row = buildChainEvent(thresholdEvt, "threshold_updated", eventFields(thresholdEvt));
+    expect(row).toMatchObject({
+      id: "evt-thresh-1",
+      escrowId: null,
+      disputeId: null,
+      contractId: "CDISPUTECONTRACT",
+      eventIndex: 2,
+      action: "threshold_updated",
+      amount: null,
+      txHash: "c".repeat(64),
+      ledger: 105,
+    });
+    expect(row?.payload).toMatchObject({
+      admin,
+      threshold: 2,
+      panel_version: 3,
+    });
   });
 });
 
@@ -641,8 +733,10 @@ describe("processContractEvents", () => {
     );
 
     expect(onError).toHaveBeenCalledTimes(1);
-    expect(next).toBe(10);
-    expect(cursorValue).toBe(10);
+    // #504: a failed event holds the cursor before its ledger so a rewind
+    // re-fetches the event even when persisting the dead letter failed.
+    expect(next).toBe(9);
+    expect(cursorValue).toBe(9);
   });
 
   it("keeps going when one event fails", async () => {
@@ -671,7 +765,9 @@ describe("processContractEvents", () => {
 
     expect(dispatch).toHaveBeenCalledTimes(2);
     expect(onError).toHaveBeenCalledTimes(1);
-    expect(next).toBe(11);
+    // #504: the later event was still applied, but the cursor stays before the
+    // failed ledger (10) so the failed event is retried rather than skipped.
+    expect(next).toBe(9);
   });
 });
 
@@ -952,12 +1048,17 @@ interface FakeMilestone {
 }
 
 interface FakeDispute {
+  id?: string;
   onChainId: bigint | null;
   jobId: string;
   raisedByAddress: string;
   reason: string;
   status: "RAISED" | "RESOLVED";
   resolvedAt: Date | null;
+  clientShare?: string | null;
+  freelancerShare?: string | null;
+  resolvedTxHash?: string | null;
+  raiseTxHash?: string | null;
 }
 
 interface FakeJob {
@@ -1010,6 +1111,19 @@ type FakeWhere = {
   job?: { escrowId: bigint | null };
 };
 
+interface FakeApprovalRow {
+  id: string;
+  disputeId: string;
+  panelVersion: number;
+  arbitrator: string;
+  clientShare: string;
+  freelancerShare: string;
+  eventId: string;
+  txHash: string | null;
+  ledger: bigint;
+  approvedAt: Date;
+}
+
 interface FakeRatingRow {
   jobId: string;
   raterId: string;
@@ -1026,7 +1140,11 @@ interface FakeRatingRow {
  * assert them. The cast at the end hides Prisma's own promise type, which the
  * fake has no need to reproduce.
  */
-function makeStore(jobs: FakeJob[], ratings: FakeRatingRow[] = []): IndexerStore {
+function makeStore(
+  jobs: FakeJob[],
+  ratings: FakeRatingRow[] = [],
+  approvals: FakeApprovalRow[] = [],
+): IndexerStore {
   const byId = (id: string) => jobs.find((job) => job.id === id);
   const byEscrow = (escrowId: bigint | null) => jobs.filter((job) => job.escrowId === escrowId);
   const related = <T>(where: FakeWhere, pick: (job: FakeJob) => T[]): T[] =>
@@ -1071,6 +1189,17 @@ function makeStore(jobs: FakeJob[], ratings: FakeRatingRow[] = []): IndexerStore
       },
     },
     dispute: {
+      findUnique: async ({
+        where,
+      }: {
+        where: { onChainId: bigint };
+        select?: { id: true };
+      }) => {
+        const dispute = jobs
+          .flatMap((job) => job.disputes)
+          .find((d) => d.onChainId === where.onChainId);
+        return dispute ? { id: dispute.id ?? `dispute_${where.onChainId}` } : null;
+      },
       updateMany: async ({ where, data }: { where: FakeWhere; data: Partial<FakeDispute> }) => {
         const matched = related(where, (job) => job.disputes);
         for (const dispute of matched) Object.assign(dispute, data);
@@ -1091,6 +1220,7 @@ function makeStore(jobs: FakeJob[], ratings: FakeRatingRow[] = []): IndexerStore
         if (existing) {
           if (create.onChainId !== undefined) existing.onChainId = create.onChainId;
           if (create.raisedByAddress) existing.raisedByAddress = create.raisedByAddress;
+          if (create.raiseTxHash) existing.raiseTxHash = create.raiseTxHash;
           return existing;
         }
         const job = byId(create.jobId);
@@ -1102,8 +1232,41 @@ function makeStore(jobs: FakeJob[], ratings: FakeRatingRow[] = []): IndexerStore
           reason: create.reason ?? "",
           status: create.status ?? "RAISED",
           resolvedAt: create.resolvedAt ?? null,
+          ...(create.raiseTxHash ? { raiseTxHash: create.raiseTxHash } : {}),
         };
         job.disputes.push(created);
+        return created;
+      },
+    },
+    disputeApproval: {
+      upsert: async ({
+        where,
+        create,
+        update,
+      }: {
+        where: {
+          disputeId_panelVersion_arbitrator: {
+            disputeId: string;
+            panelVersion: number;
+            arbitrator: string;
+          };
+        };
+        create: Record<string, unknown>;
+        update: Record<string, unknown>;
+      }) => {
+        const key = where.disputeId_panelVersion_arbitrator;
+        const existing = approvals.find(
+          (row) =>
+            row.disputeId === key.disputeId &&
+            row.panelVersion === key.panelVersion &&
+            row.arbitrator === key.arbitrator,
+        );
+        if (existing) {
+          Object.assign(existing, update);
+          return existing;
+        }
+        const created = { id: `approval_${approvals.length + 1}`, ...create };
+        approvals.push(created as FakeApprovalRow);
         return created;
       },
     },
@@ -1212,15 +1375,23 @@ describe("dispatchEvent", () => {
     ];
 
     await dispatchEvent(
-      makeTopicEvent("resolved", 7n, {
-        client_share: nativeToScVal(0n, { type: "i128" }),
-        freelancer_share: nativeToScVal(20_000_000n, { type: "i128" }),
-      }),
+      {
+        ...makeTopicEvent("resolved", 7n, {
+          client_share: nativeToScVal(0n, { type: "i128" }),
+          freelancer_share: nativeToScVal(20_000_000n, { type: "i128" }),
+        }),
+        txHash: "resolved-tx-hash",
+      },
       makeStore(jobs),
     );
 
     expect(jobs[0].status).toBe("COMPLETED");
-    expect(jobs[0].disputes[0]).toMatchObject({ status: "RESOLVED" });
+    expect(jobs[0].disputes[0]).toMatchObject({
+      status: "RESOLVED",
+      clientShare: "0",
+      freelancerShare: "2",
+      resolvedTxHash: "resolved-tx-hash",
+    });
     expect(jobs[0].milestones.map((m) => m.status)).toEqual(["RELEASED", "RELEASED"]);
     // `escrow.resolve` sets every on-chain milestone's released_amount to its
     // full amount; the mirror has to do the same, or a resolved escrow's
@@ -1330,10 +1501,13 @@ describe("dispatchEvent", () => {
   it("records a raised dispute once, even when the event is replayed", async () => {
     const jobs = [fakeJob()];
     const store = makeStore(jobs);
-    const event = makeTopicEvent("raised", 7n, {
-      dispute_id: nativeToScVal(3n, { type: "u64" }),
-      raised_by: Address.fromString(ALICE).toScVal(),
-    });
+    const event = {
+      ...makeTopicEvent("raised", 7n, {
+        dispute_id: nativeToScVal(3n, { type: "u64" }),
+        raised_by: Address.fromString(ALICE).toScVal(),
+      }),
+      txHash: "raise-tx-hash",
+    };
 
     await dispatchEvent(event, store);
     await dispatchEvent(event, store);
@@ -1346,6 +1520,7 @@ describe("dispatchEvent", () => {
         reason: "",
         status: "RAISED",
         resolvedAt: null,
+        raiseTxHash: "raise-tx-hash",
       },
     ]);
   });
@@ -1388,12 +1563,15 @@ describe("dispatchEvent", () => {
       makeStore([fakeJob()], ratings),
     );
 
-    expect(ratings).toEqual([
+    expect(ratings).toMatchObject([
       {
         jobId: "job_1",
         raterId: `user_${rater}`,
         rateeId: `user_${ratee}`,
         score: 4,
+        status: "CONFIRMED",
+        confirmedEventId: "evt-10",
+        confirmedLedger: 10,
       },
     ]);
   });
@@ -1517,6 +1695,9 @@ class FakeDisputeStore implements DisputeLifecycleStores {
   };
 
   dispute = {
+    findUnique: async ({ where }: { where: { jobId: string } }) => {
+      return this.disputes.get(where.jobId) ?? null;
+    },
     upsert: async ({
       where,
       create,
@@ -1675,6 +1856,51 @@ describe("dispute lifecycle events", () => {
     });
   });
 
+  it("records the reason from the raised event when raised directly on-chain (#529)", async () => {
+    const db = new FakeDisputeStore();
+    db.seedJob(7n);
+
+    await handleRaised(db, { ...raised(), reason: "Direct wallet dispute" });
+
+    expect(db.disputeRows()).toHaveLength(1);
+    expect(db.disputeRows()[0]).toMatchObject({
+      onChainId: 3n,
+      reason: "Direct wallet dispute",
+      status: "RAISED",
+    });
+  });
+
+  it("falls back to on-chain dispute lookup when a legacy raised event omits reason (#529)", async () => {
+    const db = new FakeDisputeStore();
+    db.seedJob(7n);
+
+    await handleRaised(db, raised(), null, async (id) =>
+      id === 3n ? "Reason fetched from chain" : null,
+    );
+
+    expect(db.disputeRows()).toHaveLength(1);
+    expect(db.disputeRows()[0]).toMatchObject({
+      onChainId: 3n,
+      reason: "Reason fetched from chain",
+      status: "RAISED",
+    });
+  });
+
+  it("does not overwrite an existing non-empty off-chain reason, but backfills a blank one on replay (#529)", async () => {
+    const db = new FakeDisputeStore();
+    db.seedJob(7n);
+    db.seedIntentRow(7n, "Authoritative off-chain reason");
+
+    await handleRaised(db, { ...raised(), reason: "Different event reason" });
+    expect(db.disputeRows()[0].reason).toBe("Authoritative off-chain reason");
+
+    const dbBlank = new FakeDisputeStore();
+    dbBlank.seedJob(7n);
+    dbBlank.seedIntentRow(7n, "");
+    await handleRaised(dbBlank, { ...raised(), reason: "Backfilled on replay" });
+    expect(dbBlank.disputeRows()[0].reason).toBe("Backfilled on replay");
+  });
+
   it("closes an UNDER_REVIEW dispute too (an arbitrator had started)", async () => {
     const db = new FakeDisputeStore();
     db.seedJob(7n);
@@ -1727,6 +1953,7 @@ class FakeMilestoneStore implements MilestoneReleaseStores {
       amount: string;
       releasedAmount: string;
       releasedAt: Date | null;
+      releaseEventIds: string[];
     }
   >();
   private seq = 0;
@@ -1748,6 +1975,7 @@ class FakeMilestoneStore implements MilestoneReleaseStores {
         amount: spec.amount,
         releasedAmount: spec.releasedAmount ?? "0",
         releasedAt: null,
+        releaseEventIds: [],
       });
     });
     return id;
@@ -1755,6 +1983,13 @@ class FakeMilestoneStore implements MilestoneReleaseStores {
 
   jobStatus(escrowId: bigint): JobStatus | undefined {
     return this.jobs.get(escrowId)?.status;
+  }
+
+  /** Override the seeded status (default ACTIVE) for a specific scenario. */
+  setStatus(escrowId: bigint, status: JobStatus): void {
+    const job = this.jobs.get(escrowId);
+    if (!job) throw new Error(`no job for escrow ${escrowId}`);
+    job.status = status;
   }
 
   milestoneRow(jobId: string, index: number) {
@@ -1778,6 +2013,7 @@ class FakeMilestoneStore implements MilestoneReleaseStores {
             status: m.status,
             amount: m.amount,
             releasedAmount: m.releasedAmount,
+            releaseEventIds: m.releaseEventIds,
           })),
       };
     },
@@ -1791,6 +2027,19 @@ class FakeMilestoneStore implements MilestoneReleaseStores {
       for (const job of this.jobs.values()) if (job.id === where.id) job.status = data.status;
       return {};
     },
+    // `handleCancelled` only touches jobs that are still `CREATED`.
+    updateMany: async ({
+      where,
+      data,
+    }: {
+      where: { escrowId: bigint; status: JobStatus };
+      data: { status: JobStatus };
+    }) => {
+      const job = this.jobs.get(where.escrowId);
+      if (!job || job.status !== where.status) return { count: 0 };
+      job.status = data.status;
+      return { count: 1 };
+    },
   };
 
   // The handler's write surface (`MilestoneReleaseStores.milestone`).
@@ -1800,18 +2049,150 @@ class FakeMilestoneStore implements MilestoneReleaseStores {
       data,
     }: {
       where: { id: string };
-      data: { status?: MilestoneStatus; releasedAt?: Date; releasedAmount?: string };
+      data: {
+        status?: MilestoneStatus;
+        releasedAt?: Date;
+        releasedAmount?: string;
+        releaseEventIds?: string[];
+      };
     }) => {
       for (const row of this.milestones.values()) {
         if (row.id !== where.id) continue;
         if (data.status !== undefined) row.status = data.status;
         if (data.releasedAt !== undefined) row.releasedAt = data.releasedAt;
         if (data.releasedAmount !== undefined) row.releasedAmount = data.releasedAmount;
+        if (data.releaseEventIds !== undefined) row.releaseEventIds = data.releaseEventIds;
       }
       return {};
     },
   };
 }
+
+describe("milestone_reclaimed events (escrow.reclaim_milestone, issue #402)", () => {
+  const ESCROW = 7n;
+
+  /** A real `milestone_reclaimed` payload, escrow_id included from topic1. */
+  function reclaimed(index: number, amount: bigint): Record<string, unknown> {
+    return eventFields(
+      makeEvent(
+        "milestone_reclaimed",
+        {
+          index: nativeToScVal(index, { type: "u32" }),
+          amount: nativeToScVal(amount, { type: "i128" }),
+        },
+        10,
+        [nativeToScVal(ESCROW, { type: "u64" })],
+      ),
+    );
+  }
+
+  it("settles the reclaimed milestone in full while other work remains", async () => {
+    const db = new FakeMilestoneStore();
+    const jobId = db.seed(ESCROW, [{ amount: "10" }, { amount: "10" }]);
+
+    await handleMilestoneReclaimed(reclaimed(0, 40_000_000n), db);
+
+    // The 4 USDC remainder went back to the client, so nothing is still owed on
+    // this milestone — and it must not be recorded as only 4 of 10 released.
+    expect(db.milestoneRow(jobId, 0)).toMatchObject({
+      status: "RELEASED",
+      releasedAmount: "10",
+    });
+    expect(db.milestoneRow(jobId, 0).releasedAt).toBeInstanceOf(Date);
+    // The second milestone is untouched, so the escrow (and the job) continues.
+    expect(db.milestoneRow(jobId, 1).status).toBe("PENDING");
+    expect(db.jobStatus(ESCROW)).toBe("ACTIVE");
+  });
+
+  it("moves the job to REFUNDED once no unreleased milestone is left", async () => {
+    const db = new FakeMilestoneStore();
+    const jobId = db.seed(ESCROW, [
+      { amount: "10", status: "RELEASED", releasedAmount: "10" },
+      { amount: "10" },
+    ]);
+
+    await handleMilestoneReclaimed(reclaimed(1, 100_000_000n), db);
+
+    // The contract moves the escrow to Refunded when the last outstanding
+    // milestone is reclaimed, so the mirror must follow.
+    expect(db.jobStatus(ESCROW)).toBe("REFUNDED");
+    expect(db.milestoneRow(jobId, 1).status).toBe("RELEASED");
+  });
+
+  it("is dispatched by name, taking escrow_id from topic1", async () => {
+    const db = new FakeMilestoneStore();
+    const jobId = db.seed(ESCROW, [{ amount: "10" }]);
+
+    await dispatchEvent(
+      makeEvent(
+        "milestone_reclaimed",
+        {
+          index: nativeToScVal(0, { type: "u32" }),
+          amount: nativeToScVal(100_000_000n, { type: "i128" }),
+        },
+        10,
+        [nativeToScVal(ESCROW, { type: "u64" })],
+      ),
+      db as unknown as IndexerStore,
+    );
+
+    expect(db.milestoneRow(jobId, 0).status).toBe("RELEASED");
+    expect(db.jobStatus(ESCROW)).toBe("REFUNDED");
+  });
+});
+
+describe("cancelled events (escrow.cancel, issue #402)", () => {
+  const ESCROW = 7n;
+
+  function cancelled(escrowId = ESCROW): Record<string, unknown> {
+    return eventFields(
+      makeEvent(
+        "cancelled",
+        { client: Address.fromString(Keypair.random().publicKey()).toScVal() },
+        10,
+        [nativeToScVal(escrowId, { type: "u64" })],
+      ),
+    );
+  }
+
+  it("marks a still-unfunded job CANCELLED", async () => {
+    const db = new FakeMilestoneStore();
+    db.seed(ESCROW, [{ amount: "10" }]);
+    db.setStatus(ESCROW, "CREATED");
+
+    await handleCancelled(ESCROW, db);
+
+    expect(db.jobStatus(ESCROW)).toBe("CANCELLED");
+  });
+
+  it("does not regress a job that has since been funded and completed", async () => {
+    const db = new FakeMilestoneStore();
+    db.seed(ESCROW, [{ amount: "10" }]);
+    db.setStatus(ESCROW, "COMPLETED");
+
+    // A replayed event (cursor rewind) must not rewrite settled state.
+    await handleCancelled(ESCROW, db);
+    expect(db.jobStatus(ESCROW)).toBe("COMPLETED");
+  });
+
+  it("is dispatched by name and reads the client from the data map", async () => {
+    const db = new FakeMilestoneStore();
+    db.seed(ESCROW, [{ amount: "10" }]);
+    db.setStatus(ESCROW, "CREATED");
+
+    await dispatchEvent(
+      makeEvent(
+        "cancelled",
+        { client: Address.fromString(Keypair.random().publicKey()).toScVal() },
+        10,
+        [nativeToScVal(ESCROW, { type: "u64" })],
+      ),
+      db as unknown as IndexerStore,
+    );
+
+    expect(db.jobStatus(ESCROW)).toBe("CANCELLED");
+  });
+});
 
 describe("milestone_released events (issue #25)", () => {
   const ESCROW = 7n;
@@ -1884,5 +2265,272 @@ describe("milestone_released events (issue #25)", () => {
 
     expect(db.milestoneRow(jobId, 0)).toMatchObject({ status: "RELEASED", releasedAmount: "10" });
     expect(db.jobStatus(ESCROW)).toBe("COMPLETED");
+  });
+
+  it("does not double-count a replayed partial release event (#500)", async () => {
+    const db = new FakeMilestoneStore();
+    const jobId = db.seed(ESCROW, [{ amount: "10" }]);
+    const event = released(0, 40_000_000n);
+
+    await handleMilestoneReleased(event, db);
+    const afterFirst = structuredClone(db.milestoneRow(jobId, 0));
+
+    // A cursor rewind / redelivery replays the exact same event.
+    await handleMilestoneReleased(event, db);
+
+    expect(db.milestoneRow(jobId, 0)).toEqual(afterFirst);
+    expect(db.milestoneRow(jobId, 0)).toMatchObject({
+      status: "PENDING",
+      releasedAmount: "4",
+      releasedAt: null,
+    });
+    expect(db.jobStatus(ESCROW)).toBe("ACTIVE");
+  });
+
+  it("does not double-count a replayed full release event (#500)", async () => {
+    const db = new FakeMilestoneStore();
+    const jobId = db.seed(ESCROW, [{ amount: "10" }]);
+    const event = released(0, TEN);
+
+    await handleMilestoneReleased(event, db);
+    const afterFirst = structuredClone(db.milestoneRow(jobId, 0));
+
+    await handleMilestoneReleased(event, db);
+
+    expect(db.milestoneRow(jobId, 0)).toEqual(afterFirst);
+    expect(db.milestoneRow(jobId, 0)).toMatchObject({
+      status: "RELEASED",
+      releasedAmount: "10",
+    });
+    expect(db.jobStatus(ESCROW)).toBe("COMPLETED");
+  });
+
+  it("keeps amounts and statuses stable when the same event is applied concurrently (#500)", async () => {
+    const db = new FakeMilestoneStore();
+    const jobId = db.seed(ESCROW, [{ amount: "10" }, { amount: "10" }]);
+    const event = released(0, 40_000_000n);
+
+    // Two indexer instances racing on the same event.
+    await Promise.all([handleMilestoneReleased(event, db), handleMilestoneReleased(event, db)]);
+
+    expect(db.milestoneRow(jobId, 0)).toMatchObject({
+      status: "PENDING",
+      releasedAmount: "4",
+      releasedAt: null,
+    });
+    expect(db.milestoneRow(jobId, 1)).toMatchObject({
+      status: "PENDING",
+      releasedAmount: "0",
+    });
+    expect(db.jobStatus(ESCROW)).toBe("ACTIVE");
+  });
+
+  it("conserves funds across partial releases and replays of multiple milestones (#500)", async () => {
+    const db = new FakeMilestoneStore();
+    const jobId = db.seed(ESCROW, [{ amount: "10" }, { amount: "10" }]);
+
+    const partial0 = released(0, 40_000_000n);
+    const rest0 = released(0, 60_000_000n);
+    const partial1 = released(1, 25_000_000n);
+
+    // First pass, with each event replayed immediately after it lands.
+    for (const event of [partial0, rest0, partial1]) {
+      await handleMilestoneReleased(event, db);
+      await handleMilestoneReleased(event, db);
+    }
+
+    // 4 + 6 = 10 on milestone 0, 2.5 of 10 on milestone 1: nothing counted twice.
+    expect(db.milestoneRow(jobId, 0)).toMatchObject({
+      status: "RELEASED",
+      releasedAmount: "10",
+    });
+    expect(db.milestoneRow(jobId, 1)).toMatchObject({
+      status: "PENDING",
+      releasedAmount: "2.5",
+    });
+    // Milestone 1 is still open, so the job must not be settled yet.
+    expect(db.jobStatus(ESCROW)).toBe("ACTIVE");
+
+    // A full rewind replays the whole sequence; nothing may move.
+    const snapshot = [structuredClone(db.milestoneRow(jobId, 0)), structuredClone(db.milestoneRow(jobId, 1))];
+    for (const event of [partial0, rest0, partial1]) {
+      await handleMilestoneReleased(event, db);
+    }
+
+    expect([db.milestoneRow(jobId, 0), db.milestoneRow(jobId, 1)]).toEqual(snapshot);
+    expect(db.jobStatus(ESCROW)).toBe("ACTIVE");
+  });
+});
+describe("approved event persistence (#519)", () => {
+  const ARB_A = Keypair.random().publicKey();
+  const ARB_B = Keypair.random().publicKey();
+
+  function approvedEvent(
+    overrides: { panelVersion?: number; arbitrator?: string; clientShare?: bigint } = {},
+    ledger = 55,
+  ): ContractEventLike {
+    return {
+      ...makeEvent(
+        "approved",
+        {
+          escrow_id: nativeToScVal(7n, { type: "u64" }),
+          arbitrator: Address.fromString(overrides.arbitrator ?? ARB_A).toScVal(),
+          panel_version: nativeToScVal(overrides.panelVersion ?? 1, { type: "u32" }),
+          client_share: nativeToScVal(overrides.clientShare ?? 600n, { type: "i128" }),
+          freelancer_share: nativeToScVal(400n, { type: "i128" }),
+        },
+        ledger,
+        [nativeToScVal(3n, { type: "u64" })],
+      ),
+      txHash: "tx-approved",
+      ledgerClosedAt: "2026-01-02T03:04:05.000Z",
+    };
+  }
+
+  function disputedJob(): FakeJob {
+    return fakeJob({
+      disputes: [
+        {
+          id: "dispute_db_1",
+          onChainId: 3n,
+          jobId: "job_1",
+          raisedByAddress: ALICE,
+          reason: "work incomplete",
+          status: "RAISED",
+          resolvedAt: null,
+        },
+      ],
+    });
+  }
+
+  it("stores ledger, transaction, event id and shares for an approval", async () => {
+    const approvals: FakeApprovalRow[] = [];
+    await dispatchEvent(approvedEvent(), makeStore([disputedJob()], [], approvals));
+
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0]).toMatchObject({
+      disputeId: "dispute_db_1",
+      panelVersion: 1,
+      arbitrator: ARB_A,
+      clientShare: "600",
+      freelancerShare: "400",
+      eventId: "evt-55",
+      txHash: "tx-approved",
+      ledger: 55n,
+    });
+    expect(approvals[0].approvedAt.toISOString()).toBe("2026-01-02T03:04:05.000Z");
+  });
+
+  it("is idempotent when the same approval event is replayed", async () => {
+    const approvals: FakeApprovalRow[] = [];
+    const store = makeStore([disputedJob()], [], approvals);
+    const event = approvedEvent();
+
+    await dispatchEvent(event, store);
+    await dispatchEvent(event, store);
+    await dispatchEvent(approvedEvent({ clientShare: 650n }), store);
+
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0].clientShare).toBe("650");
+    expect(approvals[0].freelancerShare).toBe("400");
+  });
+
+  it("retains approvals from an older panel version after rotation", async () => {
+    const approvals: FakeApprovalRow[] = [];
+    const store = makeStore([disputedJob()], [], approvals);
+
+    await dispatchEvent(approvedEvent({ panelVersion: 1 }), store);
+    await dispatchEvent(
+      approvedEvent({ panelVersion: 2, arbitrator: ARB_B, clientShare: 500n }, 56),
+      store,
+    );
+
+    expect(approvals).toHaveLength(2);
+    expect(approvals.map((a) => [a.panelVersion, a.arbitrator])).toEqual([
+      [1, ARB_A],
+      [2, ARB_B],
+    ]);
+  });
+
+  it("throws for an unlinked dispute so the caller dead-letters the event", async () => {
+    const approvals: FakeApprovalRow[] = [];
+    const store = makeStore([fakeJob()], [], approvals);
+    const event = approvedEvent();
+
+    await expect(
+      handleApproved(
+        store as unknown as Parameters<typeof handleApproved>[0],
+        decodeEventFields(event, EVENT_TOPIC_FIELDS.approved),
+        event,
+      ),
+    ).rejects.toThrow(/unlinked dispute/);
+  });
+});
+
+describe("webhook dispatch does not block indexer progress (#493)", () => {
+  it("advances the cursor and processes later events while a webhook endpoint hangs", async () => {
+    const events = [
+      makeEvent("funded", { escrow_id: nativeToScVal(7n, { type: "u64" }) }, 10),
+      makeEvent("refunded", { escrow_id: nativeToScVal(7n, { type: "u64" }) }, 11),
+    ];
+    const source = { getEvents: vi.fn(async () => ({ events, latestLedger: 11 })) };
+    let cursorValue = 9;
+    const cursor = {
+      get: async () => cursorValue,
+      set: async (ledger: number) => {
+        cursorValue = ledger;
+      },
+    };
+
+    // A subscriber whose endpoint never responds. If dispatch awaited delivery
+    // inline, this promise would never settle and the cursor would never move.
+    const hangingFetch = vi.fn(
+      () => new Promise<Response>(() => {}),
+    );
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = hangingFetch as unknown as typeof fetch;
+
+    try {
+      const dispatched: string[] = [];
+      const dispatch = vi.fn(async (event: ContractEventLike) => {
+        dispatched.push(event.id!);
+      });
+
+      const next = await processContractEvents(source, cursor, [CONTRACT], dispatch);
+
+      // Both events were processed and the cursor advanced to the tip even
+      // though the webhook endpoint is still hanging.
+      expect(dispatched).toEqual(["evt-10", "evt-11"]);
+      expect(next).toBe(11);
+      expect(cursorValue).toBe(11);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not await webhook delivery inside dispatchEvent", async () => {
+    const jobs = [fakeJob()];
+    const store = makeStore(jobs);
+
+    const hangingFetch = vi.fn(
+      () => new Promise<Response>(() => {}),
+    );
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = hangingFetch as unknown as typeof fetch;
+
+    try {
+      // dispatchEvent must resolve promptly; a hanging webhook must not keep
+      // the indexer's event handler pending.
+      await expect(
+        dispatchEvent(
+          makeEvent("funded", { escrow_id: nativeToScVal(7n, { type: "u64" }) }),
+          store,
+        ),
+      ).resolves.toBeUndefined();
+
+      expect(jobs[0].status).toBe("ACTIVE");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

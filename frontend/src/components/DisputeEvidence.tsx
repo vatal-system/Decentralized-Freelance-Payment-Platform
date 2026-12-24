@@ -7,16 +7,9 @@
  * arbitrators; this view is rendered for a participant who has connected a
  * wallet, and the panel reads the same endpoint through its own tooling.
  *
- * Contributor Notes:
- * - The dispute id is the off-chain row id, resolved by `JobDetail` from
- *   `GET /api/jobs/:id`, not the on-chain dispute id.
- * - Attachments follow the deliverable pattern: the browser reads the file as a
- *   data URL and the API stores it, capped at 2 MiB in both places. A deployment
- *   with object storage should replace `fileUrl` with the uploaded object's URL.
- * - Evidence requests need a bearer token, so the list is loaded after wallet
- *   authentication rather than on page mount.
- * - The record closes when arbitration starts (`UNDER_REVIEW`): the form is
- *   replaced by a locked notice instead of letting a submission 409.
+ * Issue #517 additions: the list is cursor-paginated, bounded metadata only
+ * (inline data URLs are never returned in the listing), quota usage/limits are
+ * shown, and inline attachment bytes are fetched on demand.
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -25,18 +18,30 @@ import {
   addDisputeEvidence,
   authenticate,
   fetchDisputeEvidence,
+  fetchDisputeEvidenceContent,
   type AddDisputeEvidenceInput,
   type DisputeEvidenceApi,
+  type DisputeEvidenceLimits,
+  type DisputeEvidenceUsage,
 } from "../lib/api";
 import { shortAddress } from "../lib/address";
 import {
+  DISPUTE_EVIDENCE_ACCEPT,
   MAX_DISPUTE_EVIDENCE_BYTES,
+  assessEvidenceAttachment,
   readFileAsDataUrl,
+  validateEvidenceFile,
 } from "../lib/disputeEvidence";
 import { formatDate } from "../lib/time";
 
 /** Statuses in which the dispute record is still open for submissions. */
 const OPEN_STATUS = "RAISED";
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.ceil(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 export default function DisputeEvidence({
   disputeId,
@@ -50,6 +55,13 @@ export default function DisputeEvidence({
   const { publicKey, connect, signMessage } = useWallet();
   const [evidence, setEvidence] = useState<DisputeEvidenceApi[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [limits, setLimits] = useState<DisputeEvidenceLimits | null>(null);
+  const [usage, setUsage] = useState<DisputeEvidenceUsage | null>(null);
+  const [contentUrls, setContentUrls] = useState<Record<string, string>>({});
+  const [contentLoading, setContentLoading] = useState<string | null>(null);
+  const [contentError, setContentError] = useState<string | null>(null);
 
   const [note, setNote] = useState("");
   const [file, setFile] = useState<File | null>(null);
@@ -57,6 +69,7 @@ export default function DisputeEvidence({
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const objectUrls = useRef<string[]>([]);
 
   const isOpen = status === OPEN_STATUS;
 
@@ -65,23 +78,110 @@ export default function DisputeEvidence({
     setLoadError(null);
     try {
       const token = await authenticate(publicKey, signMessage);
-      setEvidence(await fetchDisputeEvidence(disputeId, token));
+      const raw = await fetchDisputeEvidence(disputeId, token);
+      // Tolerate the legacy bare-array response while the paginated envelope
+      // is the canonical shape.
+      const page = Array.isArray(raw)
+        ? {
+            evidence: raw,
+            pageInfo: { limit: raw.length, hasMore: false, nextCursor: null },
+            limits: limits ?? {
+              maxItems: 30,
+              maxBytesPerItem: MAX_DISPUTE_EVIDENCE_BYTES,
+              maxTotalBytes: 20 * 1024 * 1024,
+            },
+            usage: usage ?? { items: raw.length, totalBytes: 0 },
+          }
+        : raw;
+      setEvidence(page.evidence);
+      setNextCursor(page.pageInfo.nextCursor);
+      setLimits(page.limits);
+      setUsage(page.usage);
     } catch (err) {
       setLoadError(
         err instanceof Error ? err.message : "Could not load dispute evidence",
       );
     }
+    // `limits` and `usage` are only fallbacks for the legacy bare-array shape;
+    // re-running the initial load when they change would loop after setState.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [disputeId, publicKey, signMessage]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
+  useEffect(
+    () => () => {
+      for (const url of objectUrls.current) URL.revokeObjectURL(url);
+      objectUrls.current = [];
+    },
+    [],
+  );
+
+  async function handleLoadMore() {
+    if (!publicKey || !nextCursor) return;
+    setLoadingMore(true);
+    setLoadError(null);
+    try {
+      const token = await authenticate(publicKey, signMessage);
+      const raw = await fetchDisputeEvidence(disputeId, token, { cursor: nextCursor });
+      const page = Array.isArray(raw)
+        ? {
+            evidence: raw,
+            pageInfo: { limit: raw.length, hasMore: false, nextCursor: null },
+            limits: limits ?? {
+              maxItems: 30,
+              maxBytesPerItem: MAX_DISPUTE_EVIDENCE_BYTES,
+              maxTotalBytes: 20 * 1024 * 1024,
+            },
+            usage: usage ?? { items: raw.length, totalBytes: 0 },
+          }
+        : raw;
+      setEvidence((prev) => [...(prev ?? []), ...page.evidence]);
+      setNextCursor(page.pageInfo.nextCursor);
+      setLimits(page.limits);
+      setUsage(page.usage);
+    } catch (err) {
+      setLoadError(
+        err instanceof Error ? err.message : "Could not load more dispute evidence",
+      );
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+
+  async function handleLoadContent(entry: DisputeEvidenceApi) {
+    if (!publicKey) return;
+    setContentError(null);
+    setContentLoading(entry.id);
+    try {
+      const token = await authenticate(publicKey, signMessage);
+      const blob = await fetchDisputeEvidenceContent(disputeId, entry.id, token);
+      const url = URL.createObjectURL(blob);
+      objectUrls.current.push(url);
+      setContentUrls((prev) => ({ ...prev, [entry.id]: url }));
+    } catch (err) {
+      setContentError(
+        err instanceof Error ? err.message : "Could not load attachment content",
+      );
+    } finally {
+      setContentLoading(null);
+    }
+  }
+
   function handleFileChange(selected: File | null) {
     setSubmitError(null);
     setFileError(null);
     if (!selected) {
       setFile(null);
+      return;
+    }
+    const checked = validateEvidenceFile(selected);
+    if (!checked.ok) {
+      setFile(null);
+      if (fileInput.current) fileInput.current.value = "";
+      setFileError(checked.message);
       return;
     }
     if (selected.size > MAX_DISPUTE_EVIDENCE_BYTES) {
@@ -113,17 +213,23 @@ export default function DisputeEvidence({
       const input: AddDisputeEvidenceInput = {};
       if (text) input.note = text;
       if (file) {
+        const checked = validateEvidenceFile(file);
+        if (!checked.ok) {
+          throw new Error(checked.message);
+        }
         if (file.size > MAX_DISPUTE_EVIDENCE_BYTES) {
           throw new Error("Attachments must be 2 MB or smaller.");
         }
         input.fileName = file.name;
-        input.fileUrl = await readFileAsDataUrl(file);
+        input.fileUrl = await readFileAsDataUrl(file, checked.fileType);
         input.fileSize = file.size;
-        if (file.type) input.fileType = file.type;
+        input.fileType = checked.fileType;
       }
 
-      const created = await addDisputeEvidence(disputeId, input, token);
-      setEvidence((prev) => [...(prev ?? []), created]);
+      const result = await addDisputeEvidence(disputeId, input, token);
+      setEvidence((prev) => [...(prev ?? []), result.evidence]);
+      setUsage(result.usage);
+      setLimits(result.limits);
       setNote("");
       setFile(null);
       if (fileInput.current) fileInput.current.value = "";
@@ -163,6 +269,14 @@ export default function DisputeEvidence({
               {loadError}
             </p>
           )}
+          {limits && usage && (
+            <p className="muted" data-testid="evidence-quota">
+              Evidence quota: {usage.items} / {limits.maxItems} items ·{" "}
+              {formatBytes(usage.totalBytes)} / {formatBytes(limits.maxTotalBytes)} used
+              (max {formatBytes(limits.maxBytesPerItem)} per attachment). Evidence is
+              immutable once arbitration starts.
+            </p>
+          )}
           {evidence !== null && evidence.length === 0 && (
             <p className="muted">No evidence submitted yet.</p>
           )}
@@ -176,24 +290,100 @@ export default function DisputeEvidence({
                       {shortAddress(entry.author?.stellarAddress ?? "")}
                     </code>{" "}
                     · <time dateTime={entry.createdAt}>{formatDate(entry.createdAt)}</time>
+                    {(entry.checksum || entry.contentHash) && (
+                      <>
+                        {" "}
+                        ·{" "}
+                        <code title={`SHA-256: ${entry.checksum ?? entry.contentHash}`}>
+                          sha256:{(entry.checksum ?? entry.contentHash ?? "").slice(0, 12)}…
+                        </code>
+                      </>
+                    )}
                   </p>
-                  {entry.note && <p>{entry.note}</p>}
-                  {entry.fileName && entry.fileUrl && (
-                    <p>
-                      <a
-                        href={entry.fileUrl}
-                        download={entry.fileName}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        {entry.fileName}
-                      </a>
-                      {entry.fileSize ? ` (${Math.ceil(entry.fileSize / 1024)} KB)` : ""}
+                  {entry.purgedAt && (
+                    <p className="muted" data-testid="evidence-purged">
+                      Content purged per retention policy on {formatDate(entry.purgedAt)}.
                     </p>
                   )}
+                  {entry.note && <p>{entry.note}</p>}
+                  {entry.fileName && entry.hasInlineContent && !entry.fileUrl && (
+                    <p>
+                      {contentUrls[entry.id] ? (
+                        <a href={contentUrls[entry.id]} download={entry.fileName}>
+                          {entry.fileName}
+                        </a>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void handleLoadContent(entry)}
+                          disabled={contentLoading === entry.id}
+                          aria-busy={contentLoading === entry.id}
+                        >
+                          {contentLoading === entry.id
+                            ? `Loading ${entry.fileName}…`
+                            : `Load ${entry.fileName}`}
+                        </button>
+                      )}
+                    </p>
+                  )}
+                  {entry.fileName && entry.fileUrl && (() => {
+                    const attachment = assessEvidenceAttachment(entry);
+                    const sizeNote = entry.fileSize
+                      ? ` (${Math.ceil(entry.fileSize / 1024)} KB)`
+                      : "";
+                    if (attachment.kind === "unsafe") {
+                      return (
+                        <p>
+                          <span title={attachment.reason}>
+                            {entry.fileName} (attachment unavailable: {attachment.reason})
+                          </span>
+                          {sizeNote}
+                        </p>
+                      );
+                    }
+                    if (attachment.kind === "inline") {
+                      return (
+                        <p>
+                          <a href={attachment.href} download={attachment.download}>
+                            {entry.fileName}
+                          </a>
+                          {sizeNote}
+                        </p>
+                      );
+                    }
+                    return (
+                      <p>
+                        <a
+                          href={attachment.href}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          {entry.fileName}
+                        </a>
+                        {sizeNote}
+                      </p>
+                    );
+                  })()}
                 </li>
               ))}
             </ul>
+          )}
+          {contentError && (
+            <p role="alert" className="alert alert-error">
+              {contentError}
+            </p>
+          )}
+          {nextCursor && (
+            <p>
+              <button
+                type="button"
+                onClick={() => void handleLoadMore()}
+                disabled={loadingMore}
+                aria-busy={loadingMore}
+              >
+                {loadingMore ? "Loading more…" : "Load more evidence"}
+              </button>
+            </p>
           )}
 
           {isOpen ? (
@@ -215,11 +405,12 @@ export default function DisputeEvidence({
               </p>
               <p>
                 <label htmlFor="dispute-evidence-file">
-                  Attachment (optional, max 2 MB)
+                  Attachment (optional, max 2 MB; PDF, PNG, JPEG, WebP, or text)
                   <input
                     id="dispute-evidence-file"
                     ref={fileInput}
                     type="file"
+                    accept={DISPUTE_EVIDENCE_ACCEPT}
                     onChange={(e) => handleFileChange(e.target.files?.[0] ?? null)}
                   />
                 </label>
@@ -237,7 +428,13 @@ export default function DisputeEvidence({
               <button
                 type="submit"
                 className="btn-primary"
-                disabled={submitting || (!note.trim() && !file)}
+                disabled={
+                  submitting ||
+                  (!note.trim() && !file) ||
+                  (usage !== null &&
+                    limits !== null &&
+                    usage.items >= limits.maxItems)
+                }
                 aria-busy={submitting}
               >
                 {submitting ? "Submitting…" : "Submit evidence"}

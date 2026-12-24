@@ -72,18 +72,18 @@ Honest snapshot of what works today (see [`docs/TESTNET.md`](./docs/TESTNET.md) 
 | `escrow` contract | ✅ Complete — milestones (editable before funding, partial releases), expiry refunds, validated inputs, TTL, events |
 | `dispute` contract | ✅ Complete — verified raise, M-of-N arbitrator panel, resolution that calls back into escrow, dispute timelock |
 | `reputation` contract | ✅ Complete — escrow-verified 1–5 ratings, amount-weighted aggregates, per-escrow anti-spam (`docs/REPUTATION.md`) |
-| Contract tests | ✅ 158 tests: 155 unit tests (escrow 82, dispute 47, reputation 26) covering every state transition and failure path, plus 3 end-to-end tests in `contracts/dispute/tests/full_flow.rs` that drive escrow + dispute + reputation together |
-| Backend tests | ✅ 681 tests |
-| Frontend tests | ✅ 515 tests (Vitest + Testing Library) — pages, components and lib helpers |
+| Contract tests | ✅ 239 tests: 236 unit tests (escrow 134, dispute 64, reputation 38) covering every state transition and failure path, plus 3 end-to-end tests in `contracts/dispute/tests/full_flow.rs` that drive escrow + dispute + reputation together |
+| Backend tests | ✅ 910 tests |
+| Frontend tests | ✅ 662 tests (Vitest + Testing Library) — pages, components and lib helpers |
 | Testnet deployment | ✅ Deployed and initialized (ids in [`deployments/testnet.json`](./deployments/testnet.json)) |
 | Frontend | 🟡 Functional MVP — connect Freighter or LOBSTR, create/fund a job, release milestones, view status, open a dispute, rate the counterparty, read reputation, browse a profile's job history and ratings, export an escrow receipt |
 | Backend API | ✅ Routes + auth implemented; contract-event indexer syncs DB state from Soroban RPC, with a dead-letter table for events it cannot apply |
 | Job discovery / filtering | ✅ Dashboard lists jobs with status + skill-tag filters and pagination (from the backend API) |
 | Multi-arbitrator / timelocked disputes | ✅ Panel with a timelock escape hatch from `Disputed` (see [`docs/DISPUTES.md`](./docs/DISPUTES.md)) |
 | Dispute resolution authorization | ✅ `POST /api/disputes/:id/resolve` requires membership in the on-chain arbitrator panel (read from the dispute contract; `ARBITRATOR_ADDRESSES` is only the fallback), and fails closed when the panel is empty |
-| Assets beyond USDC | ✅ Registry with USDC + XLM (`docs/ASSETS.md`); any SAC can be registered |
+| Assets | ✅ Explicit asset config (`docs/ASSETS.md`): canonical testnet USDC SAC is the default, canonical XLM SAC is the alternative; custom SACs are supported explicitly |
 | Wallet auth | ✅ SEP-53 message signing verified server-side, with single-use nonces persisted in PostgreSQL |
-| USDC configuration | ❌ Not wired on testnet yet — the demo uses the XLM SAC |
+| USDC configuration | ✅ Canonical testnet USDC SAC is configured by default in the manifest, backend, frontend and demo; startup/config validation fails fast when the default asset has no contract |
 | Security audit | ❌ Not audited |
 
 Scoped work is tracked in the [issue tracker](https://github.com/vatal-system/Decentralized-Freelance-Payment-Platform/issues); design notes for issues #2-#18 live in [`docs/wave-issues/`](./docs/wave-issues/).
@@ -104,7 +104,8 @@ Client / Freelancer ── submit(rater, ratee, escrow_id, score) ──► Repu
 ```
 
 - **escrow** enforces the state machine `Created → Active → Completed`, with
-  `Disputed → Completed` (via arbitration), `Active → Refunded` (expiry) and
+  `Disputed → Completed` (via arbitration), `Active → Refunded` (expiry, or the
+  last outstanding milestone reclaimed after its own deadline) and
   `Created → Cancelled` (the client closes an unfunded job).
 - **dispute** can only change escrow funds through `escrow.resolve`, which
   independently checks that the shares sum to the funds held.
@@ -131,18 +132,26 @@ state machine, cross-contract calls, and the backend's role — see
 | `apply_dispute_contract()` | Admin-only; step 2 — applies the pending dispute contract once the timelock has elapsed |
 | `cancel_dispute_contract_change()` | Admin-only; cancels a pending dispute-contract rotation |
 | `pending_dispute_contract()` | View: the pending dispute contract and its `effective_at`, if any |
-| `set_dispute_timeout(timeout_seconds)` | Admin-only; configures the positive timeout for future disputes (default: 7 days) |
+| `set_dispute_timeout(timeout_seconds)` | Admin-only; configures the timeout for future disputes, 1 second to 365 days (default: 7 days) |
+| `set_dispute_bond(bond_amount)` | Admin-only; sets the refundable dispute bond in token base units (0 disables; default 0) |
+| `set_max_active_disputes(limit)` | Admin-only; sets the per-address concurrent open-dispute limit (0 disables; default 5) |
+| `set_code(new_wasm_hash)` / `apply_code_upgrade()` / `cancel_code_upgrade()` | Admin-only, two-step bytecode upgrade: `set_code` stages the hash, `apply_code_upgrade` switches to it after a two day timelock, `cancel_code_upgrade` drops it. Read `pending_code_upgrade()` |
+| `set_allowed_token(token, allowed)` | Admin-only; lists or delists a token. The first listing activates the allowlist, after which `create` and `fund` reject unlisted tokens (`UnsupportedToken`). Read `is_token_allowed(token)` and `token_allowlist_active()` |
+| `forfeit_dispute_bond(escrow_id, recipient)` | Admin-only; forfeits a `Disputed` escrow's refundable bond to `recipient` for a frivolous dispute |
 | `create(client, freelancer, token, milestones, expiry)` | Creates an unfunded escrow and returns its id |
 | `update_milestones(escrow_id, milestones)` | Client-only milestone editing, before funding |
 | `cancel(escrow_id)` | Client-only; closes an unfunded `Created` escrow, which becomes `Cancelled` |
 | `fund(escrow_id)` | Client-only; moves the asset into escrow before expiry and activates the job |
 | `release_milestone(escrow_id, milestone_index)` | Releases a whole milestone to the freelancer |
 | `release_partial(escrow_id, milestone_index, amount)` | Releases part of a milestone; tracks `released_amount` |
-| `open_dispute(escrow_id, initiator)` | Either participant freezes the escrow |
+| `open_dispute(escrow_id, initiator)` | Either participant freezes the escrow, enforcing the active-dispute limit and collecting the refundable bond |
 | `reclaim_after_dispute_timeout(escrow_id)` | Client-only escape hatch once the configured dispute timelock passes |
-| `resolve(escrow_id, client_share, freelancer_share)` | Dispute-contract-only; splits the funds |
+| `claim_stalled_dispute(escrow_id)` | Freelancer-only; 7 days after the dispute deadline, splits the held funds equally |
+| `reclaim_milestone(escrow_id, milestone_index)` | Client-only; refunds one overdue milestone's unreleased remainder once that milestone's own `deadline` passes, without waiting for the escrow expiry. Earlier partial releases are not clawed back |
+| `refunded_amount(escrow_id, milestone_index)` | View: the part of a milestone returned to the client by a reclaim or refund; the freelancer was paid `released_amount` minus this |
+| `resolve(escrow_id, client_share, freelancer_share)` | Dispute-contract-only; splits the funds and returns the recorded dispute bond |
 | `reclaim_expired(escrow_id)` | Client-only refund of the unreleased remainder after expiry; earlier partial releases are not clawed back |
-| `get(escrow_id)` / `dispute_deadline(escrow_id)` / `dispute_contract()` / `dispute_timeout_seconds()` | Read-only views |
+| `get(escrow_id)` / `dispute_deadline(escrow_id)` / `dispute_contract()` / `dispute_timeout_seconds()` / `dispute_bond()` / `max_active_disputes()` / `active_dispute_count(address)` / `get_dispute_bond(escrow_id)` | Read-only views |
 
 ### `dispute`
 
@@ -150,9 +159,10 @@ state machine, cross-contract calls, and the backend's role — see
 |----------|---------|
 | `init(arbitrators, threshold)` | One-shot setup; validates a non-empty panel of unique addresses and `1 <= threshold <= len` |
 | `raise(escrow_id, escrow_contract, raised_by, reason)` | Records the dispute and returns its id; cross-checks that the escrow is `Disputed` and `raised_by` is a party |
-| `approve(dispute_id, arbitrator, client_share, freelancer_share)` | Panel-only vote on a split; rejects negative shares only — the sum must equal the funds held, enforced later by `escrow.resolve` |
-| `arbitrate(dispute_id, client_share, freelancer_share)` | Executes the split once approvals *for that exact split* reach the threshold; cross-calls `escrow.resolve` |
-| `get(dispute_id)` / `dispute_for(escrow_contract, escrow_id)` / `arbitrators()` / `threshold()` | Read-only views |
+| `approve(dispute_id, arbitrator, client_share, freelancer_share)` | Panel-only vote on a split while the escrow is still `Disputed`; rejects negative shares only — the sum must equal the funds held, enforced later by `escrow.resolve` |
+| `arbitrate(dispute_id, client_share, freelancer_share)` | Executes the split once approvals *for that exact split* reach the threshold, if the escrow is still `Disputed`; cross-calls `escrow.resolve` |
+| `set_threshold(threshold)` / `set_panel(arbitrators, threshold)` / `add_arbitrator(arbitrator)` / `remove_arbitrator(arbitrator)` | Admin-only panel management; `set_panel` and `remove_arbitrator` bump `panel_version()` |
+| `get(dispute_id)` / `dispute_for(escrow_contract, escrow_id)` / `arbitrators()` / `threshold()` / `panel_version()` | Read-only views |
 
 ### `reputation`
 
@@ -160,6 +170,8 @@ state machine, cross-contract calls, and the backend's role — see
 |----------|---------|
 | `init(admin, escrow_contract)` | One-shot setup |
 | `set_escrow_contract(escrow_contract)` | Admin-only, for rotating the trusted escrow contract |
+| `set_code(new_wasm_hash)` | Admin-only; upgrades the contract bytecode in place, keeping ratings and aggregates |
+| `pause()` / `unpause()` / `is_paused()` | Admin-only circuit breaker for `submit` (fails with `Paused`); reads keep working |
 | `submit(rater, ratee, escrow_id, score)` | 1–5 rating for a `Completed` job, one per pair per job |
 | `get_aggregate(address)` | Amount-weighted `{ total_score, weight, count }` |
 | `get_rating(rater, escrow_id)` | A single rating |
@@ -181,7 +193,7 @@ return an **unsigned XDR** for the client to sign, and never a key.
 
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
-| `GET` | `/health` | — | Liveness probe (used by the container health check) |
+| `GET` | `/health` | — | Liveness/readiness dependency probe (db, indexer, rpc, optional replication/reconciliation); inspect status/body, not only HTTP 200 |
 | `GET` | `/api/users/challenge` | — | Issue a single-use nonce for SEP-53 signing |
 | `POST` | `/api/users/auth` | — | Verify the signed message, return a JWT |
 | `GET` | `/api/users/:address` | — | Public profile |
@@ -190,7 +202,7 @@ return an **unsigned XDR** for the client to sign, and never a key.
 | `PUT` | `/api/users/me` | ✅ | Update your own profile |
 | `GET` | `/api/jobs` | — | List jobs with status + `tag` filters and pagination. Returns `{ data, pagination: { total, page, limit, totalPages, hasMore } }` |
 | `GET` | `/api/jobs/tags` | — | The curated skill-tag taxonomy |
-| `GET` | `/api/jobs/saved` | ✅ | The caller's bookmarked jobs, newest first |
+| `GET` | `/api/jobs/saved` | ✅ | The caller's bookmarked jobs, newest first, paged with `page` and `limit` (max 100) |
 | `POST` | `/api/jobs/:id/save` | ✅ | Bookmark a job (idempotent) |
 | `DELETE` | `/api/jobs/:id/save` | ✅ | Remove a bookmark |
 | `POST` | `/api/jobs` | ✅ | Create the off-chain job record |
@@ -199,17 +211,22 @@ return an **unsigned XDR** for the client to sign, and never a key.
 | `PUT` | `/api/jobs/:id/assign` | ✅ | Assign a freelancer |
 | `POST` | `/api/escrow/build/create` | ✅ | Build `escrow.create` |
 | `POST` | `/api/escrow/build/fund` | ✅ | Build `escrow.fund` |
+| `POST` | `/api/escrow/build/cancel` | ✅ | Build `escrow.cancel` (client, closes an unfunded escrow) |
 | `POST` | `/api/escrow/build/release` | ✅ | Build `escrow.release_milestone` |
 | `POST` | `/api/escrow/build/reclaim` | ✅ | Build `escrow.reclaim_expired` |
 | `POST` | `/api/escrow/build/reclaim-dispute` | ✅ | Build `escrow.reclaim_after_dispute_timeout` (client, after the configured dispute timelock) |
+| `POST` | `/api/escrow/build/reclaim-milestone` | ✅ | Build `escrow.reclaim_milestone` (client, once that milestone's deadline has passed) |
 | `POST` | `/api/escrow/build/update-milestones` | ✅ | Build `escrow.update_milestones` (client, before funding) |
 | `PUT` | `/api/escrow/:escrowId/milestones` | ✅ | Record a confirmed milestone edit |
 | `GET` | `/api/escrow/:escrowId/receipt` | — | Printable receipt: job, milestones, releases, transaction links |
 | `POST` | `/api/escrow/sync/:jobId` | ✅ | Link an escrow id to a job |
 | `POST` | `/api/disputes` | ✅ | Build `escrow.open_dispute` and record the dispute |
+| `GET` | `/api/disputes/economics` | — | On-chain dispute bond amount and per-address active-dispute limit (`502` on RPC failure) |
 | `GET` | `/api/disputes/:id` | — | Dispute detail |
-| `GET` | `/api/disputes/:id/evidence` | ✅ parties/panel | Notes and attachments submitted before arbitration |
-| `POST` | `/api/disputes/:id/evidence` | ✅ parties | Add a note and/or attachment while the dispute is `RAISED` |
+| `GET` | `/api/disputes/:id/approvals` | — | Persisted panel approvals with panel version, split, ledger/tx identity, and live panel configuration (`502` on RPC failure) |
+| `GET` | `/api/disputes/:id/evidence?limit=&cursor=` | ✅ parties/panel | Cursor-paginated evidence metadata with quotas and usage; inline payloads stripped |
+| `GET` | `/api/disputes/:id/evidence/:evidenceId/content` | ✅ parties/panel | Raw bytes of one inline evidence attachment |
+| `POST` | `/api/disputes/:id/evidence` | ✅ parties | Add a note and/or attachment while the dispute is `RAISED`, enforcing per-dispute quotas |
 | `POST` | `/api/disputes/:id/resolve` | ✅ + arbitrator | Build `dispute.arbitrate` |
 | `POST` | `/api/reputation` | ✅ | Build `reputation.submit` |
 | `GET` | `/api/reputation/:address` | — | Weighted aggregate reputation, mirroring `reputation.get_aggregate` |
@@ -263,6 +280,16 @@ React + TypeScript + Vite. Connecting opens a wallet picker with Freighter and
 LOBSTR adapters (`frontend/src/lib/wallets.ts`); both sign transactions and
 SEP-53 messages, and adding another provider only means implementing the
 adapter interface.
+
+Network checks before signing depend on what the wallet exposes: Freighter
+reports its active network passphrase and supports account/network/disconnect
+events, while LOBSTR exposes neither, so the app asks for explicit confirmation
+before every LOBSTR signature and documents that limitation in the adapter.
+Transactions can also be signed on mobile through a SEP-0007
+`web+stellar:tx` QR/link (`frontend/src/components/MobileSignModal.tsx`); the
+URI includes the transaction XDR, signer public key, active network passphrase
+and optional callback/return metadata that LOBSTR and Solar-compatible wallets
+understand.
 
 | Route | Page | Purpose |
 |-------|------|---------|
@@ -347,8 +374,8 @@ backend/              Express API, Prisma schema + migrations, event indexer
   prisma/migrations/  Committed SQL migrations, applied on container start
 frontend/             React app, Vitest config, vercel.json
 deployments/          testnet.json — machine-readable record of the live contracts
-scripts/              deploy_testnet.sh, demo_testnet.sh
-docs/                 EVENTS, ASSETS, DISPUTES, REPUTATION, TESTNET, DEPLOYMENT, wave-issues/
+scripts/              deploy_testnet.sh, verify_deployment.mjs, preflight.mjs, check_docs.mjs, smoke_test.sh, demo_testnet.sh
+docs/                 EVENTS, ASSETS, DISPUTES, REPUTATION, TESTNET, DEPLOYMENT, CONTRACT_COVERAGE, LOAD_TESTING, SLO_MONITORING, wave-issues/
 render.yaml           Render Blueprint for the backend API
 docker-compose.yml    One-command local stack (Postgres + API + frontend)
 ```
@@ -377,7 +404,8 @@ image — compose forwards the whole set (`VITE_NETWORK`, `VITE_API_URL`,
 ```bash
 VITE_API_URL=https://api.example.com \
 VITE_ESCROW_CONTRACT_ID=C... \
-VITE_XLM_CONTRACT_ID=CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC \
+VITE_USDC_CONTRACT_ID=CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA \
+  VITE_XLM_CONTRACT_ID=CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC \
   docker compose up --build
 ```
 
@@ -386,9 +414,10 @@ table below; Vite inlines them, so changing one means rebuilding the image.
 
 The backend service receives the three contract ids the indexer subscribes to —
 `ESCROW_CONTRACT_ID`, `DISPUTE_CONTRACT_ID` and `REPUTATION_CONTRACT_ID` — plus
-the `XLM_CONTRACT_ID` / `USDC_CONTRACT_ID` SACs. They default to the deployment
-recorded in `deployments/testnet.json`, so the indexer runs in the local stack
-without extra setup. To follow a redeploy, pass the ids printed by
+the canonical `USDC_CONTRACT_ID` / `XLM_CONTRACT_ID` SACs and
+`DEFAULT_ASSET=USDC`. They default to the deployment recorded in
+`deployments/testnet.json`, so the indexer runs in the local stack without extra
+setup. To follow a redeploy, pass the ids printed by
 `scripts/deploy_testnet.sh` through the environment:
 
 ```bash
@@ -446,50 +475,66 @@ not just a restart.
 | `VITE_REPUTATION_CONTRACT_ID` | ✅ | Deployed reputation contract |
 | `VITE_API_URL` | for hosted deploys | Backend origin; defaults to `http://localhost:3000` |
 | `VITE_READONLY_SOURCE` | only if your RPC requires it | Funded public key used to simulate public reads; unset uses a built-in secret-less key, so `/jobs/:id` and `/profile/:address` need no account. See [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md) |
-| `VITE_XLM_CONTRACT_ID` | to pay in XLM | Testnet XLM SAC: `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC` |
-| `VITE_USDC_CONTRACT_ID` | to pay in USDC | Empty until a USDC SAC is configured on testnet |
+| `VITE_XLM_CONTRACT_ID` | optional (XLM) | Canonical testnet XLM SAC: `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`. Unset falls back to this on testnet; explicit `""` disables XLM |
+| `VITE_USDC_CONTRACT_ID` | default asset | Canonical testnet USDC SAC: `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA` (symbol `USDC`, 7 decimals). Unset falls back to this on testnet; explicit `""` disables USDC and the post-job UI prompts for configuration |
 
 ### Backend (`backend/.env`)
 
 | Variable | Required | Notes |
 |----------|----------|-------|
 | `DATABASE_URL` | ✅ | PostgreSQL connection string |
-| `JWT_SECRET` | ✅ | **At least 32 characters** — the config schema exits the process otherwise |
+| `JWT_SECRET` | ✅ | **At least 32 characters** — the config schema exits the process otherwise. Production also rejects placeholder/dev secrets |
 | `NODE_ENV` | ✅ | `development` \| `production` \| `test` |
 | `STELLAR_NETWORK` | ✅ | `testnet` \| `mainnet` |
 | `SOROBAN_RPC_URL` | ✅ | `https://soroban-testnet.stellar.org` |
 | `ESCROW_CONTRACT_ID` | ✅ | Without it the indexer logs `No contract IDs configured` and does nothing. `docker compose` defaults it to the testnet deployment in `deployments/testnet.json` |
 | `DISPUTE_CONTRACT_ID` | ✅ | As above |
 | `REPUTATION_CONTRACT_ID` | ✅ | As above |
-| `XLM_CONTRACT_ID` | to pay in XLM | Testnet XLM SAC |
-| `USDC_CONTRACT_ID` | to pay in USDC | Empty until USDC is configured |
+| `USDC_CONTRACT_ID` | ✅ (when `DEFAULT_ASSET=USDC`) | Canonical testnet USDC SAC. The default asset must have a valid contract id in every environment; all configured contract ids must be distinct |
+| `XLM_CONTRACT_ID` | when using XLM | Canonical testnet XLM SAC (required when `DEFAULT_ASSET=XLM`) |
+| `DEFAULT_ASSET` | — | `USDC` (default) or `XLM`; used when job creation omits `asset`. Startup and preflight fail fast if it has no contract id; job creation returns 400 for an unconfigured asset |
 | `ARBITRATOR_ADDRESSES` | for dispute resolution | Fallback panel for `POST /api/disputes/:id/resolve`, used when no `DISPUTE_CONTRACT_ID` is set or the on-chain panel cannot be read (the on-chain `arbitrators()` list is authoritative otherwise). **An empty panel disables the route** — it fails closed |
-| `CORS_ORIGIN` | for production | Comma-separated browser origins allowed to call the API. Empty allows every origin and logs a warning in production |
+| `CORS_ORIGIN` | for production | Comma-separated browser origins allowed to call the API. Production requires explicit `https://` origins (empty, `*`, `http://` and localhost are rejected at startup) |
 | `INDEXER_POLL_INTERVAL_MS` | — | Defaults to `5000` |
 | `CLEANUP_INTERVAL_MS` | — | How often expired `AuthNonce` and `UserSession` rows are deleted. Defaults to `900000` (15 minutes); `0` disables the job |
 | `AUTH_RATE_LIMIT_MAX` | — | Per-IP budget for each wallet-auth route (`/api/users/challenge`, `/api/users/auth`), counted separately. Defaults to `10` |
 | `AUTH_RATE_LIMIT_WINDOW_MS` | — | Window for those budgets, in milliseconds. Defaults to `60000` |
 | `TRUST_PROXY` | — | Reverse proxy hop count (e.g. `1` behind Render/Heroku/Nginx) so rate limiting keys on real client IP. Defaults to `0` |
-| `ENABLE_API_DOCS` | for staging | When `true`, exposes Swagger UI / OpenAPI docs at `/api/docs` even with `NODE_ENV=production`. Defaults to `false` |
+| `ENABLE_API_DOCS` | development/test | Defaults to `false`. Production rejects `ENABLE_API_DOCS=true`; API docs/explorer are not exposed in production |
 | `PORT` | — | Defaults to `3000` |
+| `METRICS_TOKEN` / `METRICS_USER` + `METRICS_PASSWORD` | ✅ in production | Protects `GET /metrics`. Production refuses to start without one of these; the endpoint also fails closed if unconfigured |
+| `FRONTEND_URL` | production | Must be `https://` and non-localhost in production |
+| `ALERT_WEBHOOK_URL` | — | Optional webhook for indexer and SLO breach alerts (must be `https://` in production) |
+| `SLO_ALERT_COOLDOWN_MS` | — | Dedup window for repeated SLO alerts (default `900000`) |
+
+**Fail-fast startup (issue #558):** `backend/src/config.ts` validates the whole
+environment before serving and prints every problem (never secret values).
+Run the same checks manually with `cd backend && npm run preflight` (add
+`-- --on-chain` to compare contract pointers with the chain) or validate deploy
+outputs with `node scripts/preflight.mjs --env-file backend/.env.contracts
+--deployments deployments/testnet.json --require-network testnet --profile testnet`.
+Manifest schema/evidence can be checked with
+`node scripts/verify_deployment.mjs --manifest deployments/testnet.json`.
+In production, stale contract IDs, missing default-asset contracts, mismatched
+SAC metadata and on-chain configuration drift also stop startup.
 
 ## Testing
 
 ```bash
-# Contracts — 135 tests (132 unit + 3 integration)
+# Contracts — 239 tests (236 unit + 3 integration)
 cd contracts
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 stellar contract build          # requires stellar-cli v25.2.0+
 
-# Backend — 681 tests
+# Backend — 910 tests
 cd backend
 npx prisma generate
 npx tsc --noEmit
 npm run test:coverage
 
-# Frontend — 467 tests
+# Frontend — 662 tests
 cd frontend
 npm run lint
 npx tsc --noEmit
@@ -499,6 +544,16 @@ npm run build
 
 `test:coverage` writes an lcov report to `coverage/lcov.info`; CI uploads both
 packages' reports to Codecov. Tests also run without coverage via `npm test`.
+
+Contract bytecode coverage uses `cargo-llvm-cov` and enforces the documented
+baseline in CI: see [`docs/CONTRACT_COVERAGE.md`](./docs/CONTRACT_COVERAGE.md).
+
+Load/soak scenarios (API, SSE, indexer bursts, webhook fanout) are documented
+in [`docs/LOAD_TESTING.md`](./docs/LOAD_TESTING.md) and the nightly
+`.github/workflows/load-test.yml` workflow.
+
+Web Vitals/API timing and SLO alerting are documented in
+[`docs/SLO_MONITORING.md`](./docs/SLO_MONITORING.md).
 
 CI runs all three on every push and pull request to `main`, and applies the
 backend's Prisma migrations against a Postgres service so a broken or drifted
@@ -539,10 +594,15 @@ Full checklist, environment tables, and post-deploy verification queries:
 
 For mainnet launches, multi-sig admin governance, high-availability RPC failover, and live deployment verification:
 - **Production Runbook:** Complete step-by-step launch and emergency recovery runbook in [`docs/PRODUCTION_RUNBOOK.md`](./docs/PRODUCTION_RUNBOOK.md).
-- **Automated Smoke Tests:** Execute post-deployment health, indexer, contract drift, and CORS checks:
+- **Automated Smoke Tests:** Execute environment-aware post-deployment checks (health/readiness semantics, indexer freshness, manifest/contract readiness, SEP-53 auth with an ephemeral key, report-only build routes, docs exposure per environment, CORS/security headers):
   ```bash
-  ./scripts/smoke_test.sh --url https://api.yourdomain.com --cors https://app.yourdomain.com
+  # production expects API docs disabled (404)
+  ./scripts/smoke_test.sh --env production --url https://api.yourdomain.com \
+    --cors https://app.yourdomain.com --manifest deployments/testnet.json \
+    --env-file backend/.env.contracts
   ```
+  The script is documented in `--help`, never prints secrets, and exits `0`
+  (all required checks passed), `1` (failure), or `2` (usage/config error).
 
 | Pre-Flight Area | Requirement | Status |
 |---|---|---|
@@ -551,7 +611,7 @@ For mainnet launches, multi-sig admin governance, high-availability RPC failover
 | **Official SACs** | Mainnet Circle USDC (`CCW67...`) and Native XLM (`CAS3J...`) | Verified |
 | **Database Encryption** | PostgreSQL at-rest encryption and 7-day PITR backups | Verified |
 | **Contract Drift Sync** | Automated `verifyContractConfigurationSync()` assertion on boot | Automated |
-| **Smoke Suite** | Automated assertion of `/health`, indexer, and security headers | Automated |
+| **Smoke Suite** | Automated assertion of `/health` + `/ready` semantics, indexer freshness, contract readiness, SEP-53 auth, report-only build routes, docs exposure, CORS and security headers | Automated |
 
 ## Documentation
 
@@ -584,7 +644,11 @@ For mainnet launches, multi-sig admin governance, high-availability RPC failover
 - **Soroban RPC retains a rolling window (~7 days).** A fresh indexer starts just
   behind the chain tip rather than at genesis; a cursor older than the window is
   clamped, and the events in between are unrecoverable.
-- **USDC is not wired on testnet yet** — the demo pays with the XLM SAC.
+- **Asset configuration is explicit, not inferred from the network.** The
+  canonical testnet USDC SAC is the default and the canonical XLM SAC is
+  available for an XLM-only/local profile; the backend verifies configured asset
+  metadata on-chain at startup when RPC is reachable. Operators remain
+  responsible for trusting operator-supplied SAC ids on non-testnet profiles.
 - **Rating strength is not identity-aware.** Amount-weighting and per-escrow
   anti-spam raise the cost of farming, but a determined actor with many funded
   escrows can still inflate an aggregate.

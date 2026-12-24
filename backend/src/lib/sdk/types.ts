@@ -11,6 +11,7 @@ export enum EscrowStatus {
   Completed = "Completed",
   Disputed = "Disputed",
   Refunded = "Refunded",
+  Cancelled = "Cancelled",
 }
 
 export enum DisputeStatus {
@@ -80,11 +81,18 @@ export interface CreateArgsInput {
   token: string;
   milestones: MilestoneArg[];
   expiry: bigint;
+  decimals?: number;
 }
 
 export interface UpdateMilestonesArgsInput {
   escrowId: bigint;
   milestones: MilestoneArg[];
+  decimals?: number;
+}
+
+export interface PendingContractChange {
+  newContract: string;
+  effectiveAt: bigint;
 }
 
 export type MilestoneBatchOp =
@@ -126,6 +134,11 @@ export enum EscrowErrorCode {
   NoPendingDisputeContract = 20,
   DisputeContractTimelockActive = 21,
   InvalidDisputeContract = 22,
+  InsufficientDisputeBond = 23,
+  DisputeLimitReached = 24,
+  InvalidDisputeBond = 25,
+  NoDisputeBond = 26,
+  UnsupportedToken = 27,
 }
 
 export enum DisputeErrorCode {
@@ -143,6 +156,10 @@ export enum DisputeErrorCode {
   InvalidThreshold = 12,
   InsufficientApprovals = 13,
   Paused = 14,
+  ArbitratorExists = 15,
+  ArbitratorNotFound = 16,
+  InvalidShares = 17,
+  InvalidReason = 18,
 }
 
 export enum ReputationErrorCode {
@@ -156,4 +173,8 @@ export enum ReputationErrorCode {
   Unauthorized = 8,
   InvalidRatee = 9,
   Overflow = 10,
+  InvalidEscrowContract = 12,
+  NoPendingEscrowContract = 13,
+  EscrowContractTimelockActive = 14,
+  ZeroWeight = 15,
 }

@@ -5,14 +5,17 @@
 
 #![cfg(test)]
 
-use crate::{ReputationContract, ReputationContractClient, ReputationError};
+use crate::{
+    DataKey, ReputationContract, ReputationContractClient, ReputationError, TTL_EXTEND_TO,
+    TTL_THRESHOLD,
+};
 use escrow::{EscrowContract, EscrowContractClient, Milestone};
 use interface::{EscrowData, EscrowError, EscrowStatus};
 use soroban_sdk::{
     contract, contractimpl, contracttype,
-    testutils::{Address as _, Events as _, Ledger},
+    testutils::{storage::Persistent as _, Address as _, Events as _, Ledger},
     token::StellarAssetClient,
-    xdr, Address, Env, Map, Symbol, TryFromVal, Val, Vec,
+    xdr, Address, BytesN, Env, Map, Symbol, TryFromVal, Val, Vec,
 };
 
 struct Fx {
@@ -50,8 +53,8 @@ fn setup() -> Fx {
         .address();
     StellarAssetClient::new(&env, &token).mint(&client, &10_000);
 
-    let escrow = env.register(EscrowContract, ());
-    let reputation = env.register(ReputationContract, ());
+    let escrow = env.register(EscrowContract, (&admin,));
+    let reputation = env.register(ReputationContract, (&admin,));
     // The escrow's `init` rejects the escrow's own address (or an account) as the
     // dispute contract, so use a distinct registered contract as the placeholder.
     EscrowContractClient::new(&env, &escrow).init(&admin, &reputation);
@@ -202,7 +205,7 @@ fn duplicate_rating_is_rejected() {
 }
 
 #[test]
-fn zero_weight_rating_is_stored_but_not_counted() {
+fn zero_weight_rating_is_rejected_and_nothing_is_stored() {
     let env = Env::default();
     env.mock_all_auths();
     env.ledger().set_timestamp(1_000);
@@ -224,15 +227,19 @@ fn zero_weight_rating_is_stored_but_not_counted() {
         expiry: 10_000,
     });
 
-    let reputation = env.register(ReputationContract, ());
+    let reputation = env.register(ReputationContract, (&admin,));
     let rep = ReputationContractClient::new(&env, &reputation);
     rep.init(&admin, &escrow);
 
-    rep.submit(&client, &freelancer, &0, &5);
+    let res = rep.try_submit(&client, &freelancer, &0, &5);
+    assert!(matches!(res, Err(Ok(ReputationError::ZeroWeight))));
     let aggregate = rep.get_aggregate(&freelancer);
     assert_eq!(aggregate.count, 0);
     assert_eq!(aggregate.weight, 0);
-    assert_eq!(rep.get_rating(&client, &0).score, 5);
+    assert!(matches!(
+        rep.try_get_rating(&client, &0),
+        Err(Ok(ReputationError::NotFound))
+    ));
 
     MockEscrowClient::new(&env, &escrow).set_total_amount(&1_000);
     rep.submit(&client, &freelancer, &1, &4);
@@ -480,7 +487,7 @@ fn get_aggregate_does_not_call_the_escrow() {
         expiry: 10_000,
     });
 
-    let reputation = env.register(ReputationContract, ());
+    let reputation = env.register(ReputationContract, (&admin,));
     let rep = ReputationContractClient::new(&env, &reputation);
     rep.init(&admin, &escrow);
 
@@ -523,12 +530,27 @@ fn rated_event_carries_resulting_aggregate() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn init_rejects_a_front_runner() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let reputation = env.register(ReputationContract, (&admin,));
+    let client = ReputationContractClient::new(&env, &reputation);
+    let attacker = Address::generate(&env);
+    let escrow = Address::generate(&env);
+    let res = client.try_init(&attacker, &escrow);
+    assert!(matches!(res, Err(Ok(ReputationError::Unauthorized))));
+    // The deployer can still initialize afterwards.
+    client.init(&admin, &escrow);
+}
+
+#[test]
 #[should_panic]
 fn init_requires_admin_auth() {
     // Fresh env with no mocked auths: `admin.require_auth()` must panic.
     let env = Env::default();
-    let reputation = env.register(ReputationContract, ());
     let admin = Address::generate(&env);
+    let reputation = env.register(ReputationContract, (&admin,));
     let escrow = Address::generate(&env);
     ReputationContractClient::new(&env, &reputation).init(&admin, &escrow);
 }
@@ -537,7 +559,7 @@ fn init_requires_admin_auth() {
 fn set_escrow_contract_before_init_is_rejected() {
     let env = Env::default();
     env.mock_all_auths();
-    let reputation = env.register(ReputationContract, ());
+    let reputation = env.register(ReputationContract, (Address::generate(&env),));
     let escrow = Address::generate(&env);
     let res = ReputationContractClient::new(&env, &reputation).try_set_escrow_contract(&escrow);
     assert!(matches!(res, Err(Ok(ReputationError::NotInitialized))));
@@ -567,10 +589,13 @@ fn set_escrow_contract_updates_the_trusted_contract() {
         expiry: 10_000,
     });
 
-    let reputation = env.register(ReputationContract, ());
+    let reputation = env.register(ReputationContract, (&admin,));
     let rep = ReputationContractClient::new(&env, &reputation);
     rep.init(&admin, &unavailable_escrow);
     rep.set_escrow_contract(&escrow);
+    env.ledger()
+        .set_timestamp(1_000 + crate::ESCROW_CONTRACT_TIMELOCK_SECONDS);
+    rep.apply_escrow_contract();
 
     rep.submit(&client, &freelancer, &0, &5);
     assert_eq!(rep.get_aggregate(&freelancer).total_score, 5_000);
@@ -636,7 +661,7 @@ fn mock_rep<'a>(
         expiry: 10_000,
     });
 
-    let reputation = env.register(ReputationContract, ());
+    let reputation = env.register(ReputationContract, (&admin,));
     let rep = ReputationContractClient::new(env, &reputation);
     rep.init(&admin, &escrow);
     (rep, mock, client, freelancer)
@@ -689,17 +714,266 @@ fn same_whole_amount_weighs_the_same_across_token_decimals() {
 }
 
 #[test]
-fn sub_scale_dust_on_a_high_decimal_token_is_stored_but_not_counted() {
+fn sub_scale_dust_on_a_high_decimal_token_is_rejected() {
     let env = Env::default();
     let token = token_with_decimals(&env, 18);
     // 10^10 base units = 10^-8 tokens, below the 10^-7 weight resolution.
     let (rep, _, client, freelancer) = mock_rep(&env, &token, 10i128.pow(10));
 
-    rep.submit(&client, &freelancer, &0, &5);
-    assert_eq!(rep.get_rating(&client, &0).score, 5);
+    let res = rep.try_submit(&client, &freelancer, &0, &5);
+    assert!(matches!(res, Err(Ok(ReputationError::ZeroWeight))));
+    assert!(matches!(
+        rep.try_get_rating(&client, &0),
+        Err(Ok(ReputationError::NotFound))
+    ));
     let agg = rep.get_aggregate(&freelancer);
     assert_eq!(agg.count, 0);
     assert_eq!(agg.weight, 0);
+}
+
+#[test]
+fn dust_boundary_is_rejected_below_and_counted_at_the_minimum_weight() {
+    let env = Env::default();
+    // 18 decimals: the smallest countable job is 10^11 base units (weight 1).
+    let t18 = token_with_decimals(&env, 18);
+    let (rep, mock, client, freelancer) = mock_rep(&env, &t18, 10i128.pow(11) - 1);
+
+    let res = rep.try_submit(&client, &freelancer, &0, &5);
+    assert!(matches!(res, Err(Ok(ReputationError::ZeroWeight))));
+
+    mock.set_total_amount(&10i128.pow(11));
+    rep.submit(&client, &freelancer, &1, &5);
+    assert_eq!(rep.get_aggregate(&freelancer).weight, 1);
+
+    // 7 and 0 decimals never truncate: the smallest positive amount counts.
+    let t7 = token_with_decimals(&env, 7);
+    mock.set_token(&t7);
+    mock.set_total_amount(&1);
+    rep.submit(&client, &freelancer, &2, &5);
+    let t0 = token_with_decimals(&env, 0);
+    mock.set_token(&t0);
+    rep.submit(&client, &freelancer, &3, &5);
+    let agg = rep.get_aggregate(&freelancer);
+    assert_eq!(agg.count, 3);
+    assert_eq!(agg.weight, 1 + 1 + 10u64.pow(7));
+}
+
+#[test]
+fn aggregate_overflow_is_an_error_and_leaves_storage_unchanged() {
+    let env = Env::default();
+    let token = token_with_decimals(&env, 7);
+    // weight 10^19 < u64::MAX (~1.8e19), but score 5 * 10^19 overflows.
+    let (rep, mock, client, freelancer) = mock_rep(&env, &token, 10i128.pow(19));
+
+    let res = rep.try_submit(&client, &freelancer, &0, &5);
+    assert!(matches!(res, Err(Ok(ReputationError::Overflow))));
+    assert!(matches!(
+        rep.try_get_rating(&client, &0),
+        Err(Ok(ReputationError::NotFound))
+    ));
+    assert_eq!(rep.get_aggregate(&freelancer).count, 0);
+
+    // Score 1 fits once; a second 10^19 weight overflows the total instead of
+    // clamping it.
+    rep.submit(&client, &freelancer, &1, &1);
+    let before = rep.get_aggregate(&freelancer);
+    assert_eq!(before.total_score, 10u64.pow(19));
+    mock.set_total_amount(&10i128.pow(19));
+    let res = rep.try_submit(&client, &freelancer, &2, &1);
+    assert!(matches!(res, Err(Ok(ReputationError::Overflow))));
+    assert_eq!(rep.get_aggregate(&freelancer), before);
+    assert!(matches!(
+        rep.try_get_rating(&client, &2),
+        Err(Ok(ReputationError::NotFound))
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// persistent entry TTL and archival behavior
+// ---------------------------------------------------------------------------
+// The test host restores/keeps expired persistent entries rather than evicting
+// them, so actual archival is simulated by removing a persistent key. TTL
+// refresh itself is tested by advancing the ledger sequence until an entry is
+// below the refresh threshold but still live (the same approach as escrow's
+// dispute-deadline TTL tests).
+
+/// TTL of `key` in the reputation contract's persistent storage.
+fn persistent_ttl(f: &Fx, key: &DataKey) -> u32 {
+    f.env
+        .as_contract(&f.reputation, || f.env.storage().persistent().get_ttl(key))
+}
+
+/// Move the ledger forward until `key`'s TTL sits below the refresh threshold,
+/// leaving it still live. Returns the reduced TTL.
+fn age_below_ttl_threshold(f: &Fx, key: &DataKey) -> u32 {
+    let ttl = persistent_ttl(f, key);
+    assert!(ttl > TTL_THRESHOLD, "entry should start with TTL headroom");
+    let seq = f.env.ledger().sequence();
+    f.env
+        .ledger()
+        .set_sequence_number(seq + (ttl - TTL_THRESHOLD) + 1);
+    let low = persistent_ttl(f, key);
+    assert!(low < TTL_THRESHOLD, "entry should now need a refresh");
+    low
+}
+
+/// Simulate an archived/missing persistent entry.
+fn remove_persistent(f: &Fx, key: &DataKey) {
+    f.env
+        .as_contract(&f.reputation, || f.env.storage().persistent().remove(key));
+}
+
+fn assert_ttl_refreshed(renewed: u32, previous: u32) {
+    assert!(
+        renewed > previous,
+        "read/write should extend the TTL, not leave it stale"
+    );
+    assert!(renewed >= TTL_THRESHOLD);
+    assert!(renewed <= TTL_EXTEND_TO);
+}
+
+#[test]
+fn submit_sets_ttl_on_rating_counted_and_aggregate() {
+    let f = setup();
+    let escrow_id = f.completed();
+    f.rep_client()
+        .submit(&f.client, &f.freelancer, &escrow_id, &5);
+
+    let keys = [
+        DataKey::Rating(f.client.clone(), escrow_id),
+        DataKey::RatingCounted(f.freelancer.clone(), f.client.clone(), escrow_id),
+        DataKey::Aggregate(f.freelancer.clone()),
+    ];
+    for key in keys.iter() {
+        let ttl = persistent_ttl(&f, key);
+        assert!(
+            ttl >= TTL_THRESHOLD,
+            "entry must live past the refresh threshold"
+        );
+        assert!(ttl <= TTL_EXTEND_TO);
+    }
+}
+
+#[test]
+fn get_rating_extends_rating_ttl_when_read_below_threshold() {
+    let f = setup();
+    let escrow_id = f.completed();
+    f.rep_client()
+        .submit(&f.client, &f.freelancer, &escrow_id, &5);
+    let key = DataKey::Rating(f.client.clone(), escrow_id);
+
+    let low = age_below_ttl_threshold(&f, &key);
+    let rating = f.rep_client().get_rating(&f.client, &escrow_id);
+    assert_eq!(rating.score, 5);
+    assert_ttl_refreshed(persistent_ttl(&f, &key), low);
+}
+
+#[test]
+fn get_rating_extends_rating_counted_ttl_when_read_below_threshold() {
+    let f = setup();
+    let escrow_id = f.completed();
+    f.rep_client()
+        .submit(&f.client, &f.freelancer, &escrow_id, &5);
+    let key = DataKey::RatingCounted(f.freelancer.clone(), f.client.clone(), escrow_id);
+
+    let low = age_below_ttl_threshold(&f, &key);
+    f.rep_client().get_rating(&f.client, &escrow_id);
+    assert_ttl_refreshed(persistent_ttl(&f, &key), low);
+}
+
+#[test]
+fn get_aggregate_extends_aggregate_ttl_when_read_below_threshold() {
+    let f = setup();
+    let escrow_id = f.completed();
+    f.rep_client()
+        .submit(&f.client, &f.freelancer, &escrow_id, &5);
+    let key = DataKey::Aggregate(f.freelancer.clone());
+
+    let low = age_below_ttl_threshold(&f, &key);
+    let aggregate = f.rep_client().get_aggregate(&f.freelancer);
+    assert_eq!(aggregate.count, 1);
+    assert_ttl_refreshed(persistent_ttl(&f, &key), low);
+}
+
+#[test]
+fn duplicate_submit_is_rejected_below_ttl_threshold_and_read_refreshes_rating() {
+    let f = setup();
+    let escrow_id = f.completed();
+    f.rep_client()
+        .submit(&f.client, &f.freelancer, &escrow_id, &5);
+    let key = DataKey::Rating(f.client.clone(), escrow_id);
+    let low = age_below_ttl_threshold(&f, &key);
+
+    // The duplicate guard still sees the live rating below the refresh
+    // threshold. The failed call rolls back, so its TTL is unchanged.
+    let res = f
+        .rep_client()
+        .try_submit(&f.client, &f.freelancer, &escrow_id, &5);
+    assert!(matches!(res, Err(Ok(ReputationError::AlreadyRated))));
+    assert_eq!(persistent_ttl(&f, &key), low);
+    assert_eq!(f.rep_client().get_aggregate(&f.freelancer).count, 1);
+
+    // A successful rating read refreshes the raw entry.
+    assert_eq!(f.rep_client().get_rating(&f.client, &escrow_id).score, 5);
+    assert_ttl_refreshed(persistent_ttl(&f, &key), low);
+}
+
+#[test]
+fn resubmit_after_rating_archives_restores_rating_without_double_counting() {
+    let f = setup();
+    let escrow_id = f.completed();
+    f.rep_client()
+        .submit(&f.client, &f.freelancer, &escrow_id, &5);
+    let before = f.rep_client().get_aggregate(&f.freelancer);
+
+    let rating_key = DataKey::Rating(f.client.clone(), escrow_id);
+    let counted_key = DataKey::RatingCounted(f.freelancer.clone(), f.client.clone(), escrow_id);
+    let aggregate_key = DataKey::Aggregate(f.freelancer.clone());
+
+    // Simulate the raw Rating archiving while the counted marker survives.
+    remove_persistent(&f, &rating_key);
+    let low = age_below_ttl_threshold(&f, &counted_key);
+    f.rep_client()
+        .submit(&f.client, &f.freelancer, &escrow_id, &4);
+
+    // The raw rating is restored, but the surviving counted marker prevents a
+    // second aggregate increment.
+    assert_eq!(f.rep_client().get_rating(&f.client, &escrow_id).score, 4);
+    let after = f.rep_client().get_aggregate(&f.freelancer);
+    assert_eq!(after.count, before.count);
+    assert_eq!(after.weight, before.weight);
+    assert_eq!(after.total_score, before.total_score);
+
+    // Both existing entries were refreshed on the write/read path.
+    assert_ttl_refreshed(persistent_ttl(&f, &counted_key), low);
+    assert!(persistent_ttl(&f, &aggregate_key) >= TTL_THRESHOLD);
+}
+
+#[test]
+fn archived_entries_return_empty_or_not_found_without_panicking() {
+    let f = setup();
+    let escrow_id = f.completed();
+    f.rep_client()
+        .submit(&f.client, &f.freelancer, &escrow_id, &5);
+
+    let rating_key = DataKey::Rating(f.client.clone(), escrow_id);
+    let aggregate_key = DataKey::Aggregate(f.freelancer.clone());
+    remove_persistent(&f, &rating_key);
+    remove_persistent(&f, &aggregate_key);
+
+    let res = f.rep_client().try_get_rating(&f.client, &escrow_id);
+    assert!(matches!(res, Err(Ok(ReputationError::NotFound))));
+
+    let aggregate = f.rep_client().get_aggregate(&f.freelancer);
+    assert_eq!(aggregate.count, 0);
+    assert_eq!(aggregate.weight, 0);
+    assert_eq!(aggregate.total_score, 0);
+
+    // An unknown address/escrow also returns the zero aggregate / NotFound.
+    let nobody = Address::generate(&f.env);
+    assert_eq!(f.rep_client().get_aggregate(&nobody).count, 0);
+    let res = f.rep_client().try_get_rating(&f.client, &999);
+    assert!(matches!(res, Err(Ok(ReputationError::NotFound))));
 }
 
 #[test]
@@ -714,4 +988,23 @@ fn token_without_decimals_is_rejected() {
         res,
         Err(Ok(ReputationError::TokenDecimalsUnavailable))
     ));
+}
+
+#[test]
+fn set_code_before_init_is_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let reputation = env.register(ReputationContract, (Address::generate(&env),));
+    let hash = BytesN::from_array(&env, &[7u8; 32]);
+    let res = ReputationContractClient::new(&env, &reputation).try_set_code(&hash);
+    assert!(matches!(res, Err(Ok(ReputationError::NotInitialized))));
+}
+
+#[test]
+#[should_panic]
+fn set_code_requires_admin_auth() {
+    let f = setup();
+    f.env.set_auths(&[]);
+    ReputationContractClient::new(&f.env, &f.reputation)
+        .set_code(&BytesN::from_array(&f.env, &[7u8; 32]));
 }

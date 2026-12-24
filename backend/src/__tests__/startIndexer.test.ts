@@ -32,7 +32,7 @@ vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
     }
   }
 
-  return { ...actual, SorobanRpc: { ...actual.SorobanRpc, Server: FakeServer } };
+  return { ...actual, rpc: { ...actual.rpc, Server: FakeServer } };
 });
 
 // Contract ids are read when the module is first imported, so set one before the

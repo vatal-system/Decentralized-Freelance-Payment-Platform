@@ -37,13 +37,19 @@ pub struct Milestone {
     pub released: bool,
     /// How much of `amount` has already been released (starts at 0).
     pub released_amount: i128,
-    /// Unix timestamp by which this milestone is expected to be released.
+    /// Unix timestamp after which the client may reclaim this milestone's
+    /// unreleased remainder with `escrow.reclaim_milestone`.
     ///
-    /// **Advisory only — the escrow does not enforce it.** There is no
-    /// per-milestone reclaim: `reclaim_expired` refunds *every* unreleased
-    /// milestone once the escrow-level `expiry` passes, and the contract never
-    /// reads a milestone's `deadline`. Treat it as descriptive metadata until
-    /// per-milestone reclaim is implemented (see issue #48).
+    /// `0` means "no deadline": such a milestone is never overdue and can only
+    /// be refunded through `reclaim_expired`, which refunds *every* unreleased
+    /// milestone once the escrow-level `expiry` passes. The two deadlines are
+    /// deliberately independent — the milestone deadline gates one milestone,
+    /// the escrow expiry gates the whole escrow.
+    ///
+    /// `create` and `update_milestones` reject a non-zero deadline that is not
+    /// after the current ledger time or is later than the escrow `expiry`
+    /// (`InvalidMilestoneDeadline`), so an accepted deadline always falls
+    /// inside the window in which `reclaim_milestone` can become eligible.
     pub deadline: u64,
 }
 
@@ -87,7 +93,7 @@ pub enum EscrowError {
     DisputeTimeoutNotReached = 16,
     /// The milestone list exceeds [`MAX_MILESTONES`].
     TooManyMilestones = 17,
-    /// A configured dispute timeout must be greater than zero.
+    /// A configured dispute timeout must be between 1 second and 365 days.
     InvalidDisputeTimeout = 18,
     /// The contract is paused.
     Paused = 19,
@@ -98,6 +104,26 @@ pub enum EscrowError {
     /// The dispute contract address is not a usable contract address: it is
     /// an account, the zero contract address, the admin, or the escrow itself.
     InvalidDisputeContract = 22,
+    /// The dispute initiator cannot cover the configured anti-griefing bond.
+    InsufficientDisputeBond = 23,
+    /// The initiator already has the maximum number of open disputes.
+    DisputeLimitReached = 24,
+    /// A dispute bond amount must be non-negative.
+    InvalidDisputeBond = 25,
+    /// There is no bond left to forfeit for this escrow.
+    NoDisputeBond = 26,
+    /// The token is not usable: it is not on the admin's token allowlist, or it
+    /// delivered less or more than the amount transferred.
+    UnsupportedToken = 27,
+    /// A non-zero milestone deadline must be in the future and no later than
+    /// the escrow expiry.
+    InvalidMilestoneDeadline = 28,
+    /// There is no staged bytecode upgrade to apply or cancel.
+    NoPendingCodeUpgrade = 29,
+    /// The bytecode upgrade timelock has not elapsed yet.
+    CodeUpgradeTimelockActive = 30,
+    /// There is no pending admin transfer to accept or cancel.
+    NoPendingAdmin = 31,
 }
 
 // ---------------------------------------------------------------------------
@@ -108,6 +134,7 @@ pub enum EscrowError {
 #[contractclient(name = "EscrowClient")]
 pub trait EscrowInterface {
     fn get(env: Env, escrow_id: u64) -> Result<EscrowData, EscrowError>;
+    fn dispute_contract(env: Env) -> Result<Address, EscrowError>;
     fn resolve(
         env: Env,
         escrow_id: u64,

@@ -11,7 +11,9 @@
  * `kind` separates "not found" from "unavailable" (issue #108).
  *
  * Contributor Notes:
- * - Amounts are i128 stroops (7 decimals). Use `toStroops`/`fromStroops`.
+ * - Amounts are i128 base units. Use `toStroops`/`fromStroops` for display and
+ *   `parseAmountToBaseUnits` for user input (issue #499). Never convert a
+ *   monetary amount through a JS `number`.
  * - `createAndFund` runs two transactions (create then fund) because the
  *   contracts keep them separate on purpose.
  * - In-flight operations are tracked per target (kind + key), so unrelated
@@ -23,8 +25,8 @@
  *   use `runRead()`, which needs no wallet and never toasts.
  */
 
-import { useCallback, useRef, useState } from "react";
-import { TransactionBuilder, SorobanRpc, xdr } from "@stellar/stellar-sdk";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { TransactionBuilder, xdr } from "@stellar/stellar-sdk";
 import {
   CONTRACT_ADDRESSES,
   buildContractCall,
@@ -41,7 +43,16 @@ import {
   server,
   type MilestoneInput,
 } from "../lib/stellar";
-import { ContractCallError, asReadError, friendlyError, parseContractErrorCode } from "../lib/errors";
+import {
+  ContractCallError,
+  ContractReadError,
+  SubmissionError,
+  asReadError,
+  friendlyError,
+  parseContractErrorCode,
+  type ContractErrorContract,
+  type SubmissionFailureKind,
+} from "../lib/errors";
 import { assetForContractId, formatAmount } from "../lib/assets";
 import { useToasts, type ToastMeta } from "./toast-context";
 import { useWallet } from "./wallet-context";
@@ -94,10 +105,19 @@ export function normalizeDisputeStatus(status: unknown): string {
 export interface SubmitResult {
   hash: string;
   result: unknown;
-}  /** Result of `createAndFund`; `hash` is the (last) `fund` transaction. */
+}
+
+/** Callback progress after the `create` transaction confirms, before `fund`. */
+export interface CreateAndFundProgress {
+  id: bigint;
+  createHash: string;
+}
+
+/** Result of `createAndFund`; `hash` is the (last) `fund` transaction. */
 export interface CreateAndFundResult {
   id: bigint;
   hash: string;
+  createHash?: string;
 }
 
 /**
@@ -111,14 +131,37 @@ export interface OpenDisputeResult {
   disputeId: bigint;
 }
 
+/** Optional progress hooks so callers can persist each on-chain stage (#509). */
+export interface OpenDisputeOptions {
+  onOpened?: (progress: { openTxHash: string }) => void | Promise<void>;
+  onRaised?: (progress: { raiseTxHash: string; disputeId: bigint }) => void | Promise<void>;
+}
+
 /**
  * The kinds of state-changing operation the hook can have in flight. Reads are
  * not here: they are public, so they are not tracked as an operation and never
  * gate a background poll.
  */
-export type OpKind = "create" | "release" | "dispute" | "reclaim" | "rate";
+export type OpKind =
+  | "create"
+  | "fund"
+  | "release"
+  | "dispute"
+  | "resolve"
+  | "reclaim"
+  | "rate"
+  | "cancel";
 
-const WRITE_KINDS: OpKind[] = ["create", "release", "dispute", "reclaim", "rate"];
+const WRITE_KINDS: OpKind[] = [
+  "create",
+  "fund",
+  "release",
+  "dispute",
+  "resolve",
+  "reclaim",
+  "rate",
+  "cancel",
+];
 
 /**
  * `scValToNative` decodes the escrow's unit-enum `status` as a one-element array
@@ -149,15 +192,232 @@ export interface FailureInfo {
   code: number | null;
 }
 
+/** A monetary amount accepted by the hook: base units (bigint) or a decimal string. */
+export type AmountInput = bigint | string;
+
+/** Signed 128-bit integer bounds (Soroban `i128`). */
+const I128_MIN = -(1n << 127n);
+const I128_MAX = (1n << 127n) - 1n;
+
+/**
+ * Resolve the configured decimals for a token contract id. Falls back to the
+ * canonical asset metadata when the token is unknown, and never assumes 7.
+ */
+function resolveAssetDecimals(token: string): number {
+  const asset = assetForContractId(token);
+  if (asset) return asset.decimals;
+  throw new Error(
+    `Unknown asset contract ${token}: cannot determine token decimals for amount parsing.`,
+  );
+}
+
+/**
+ * Parse a monetary amount into i128 base units using the asset's configured
+ * decimals. Accepts a `bigint` (already base units) or a strict decimal string.
+ * Rejects excess fractional precision, scientific notation, negatives and
+ * values outside the i128 range instead of truncating or rounding.
+ */
+export function parseAmountInput(
+  input: AmountInput,
+  decimals: number,
+  options?: { allowZero?: boolean; label?: string },
+): bigint {
+  const label = options?.label ?? "Amount";
+  let baseUnits: bigint;
+
+  if (typeof input === "bigint") {
+    baseUnits = input;
+  } else if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (!trimmed) {
+      throw new Error(`${label} is required.`);
+    }
+    if (/[eE]/.test(trimmed)) {
+      throw new Error(`${label} must be a plain decimal value (scientific notation is not allowed).`);
+    }
+    if (!/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+      throw new Error(`${label} must be a valid decimal number.`);
+    }
+    if (trimmed.startsWith("-")) {
+      throw new Error(`${label} cannot be negative.`);
+    }
+    const [wholePart, fracPart = ""] = trimmed.split(".");
+    if (fracPart.length > decimals) {
+      throw new Error(
+        `${label} has ${fracPart.length} decimal places but this asset supports at most ${decimals}.`,
+      );
+    }
+    const paddedFrac = fracPart.padEnd(decimals, "0");
+    const digits = `${wholePart}${paddedFrac}`.replace(/^0+(?=\d)/, "");
+    baseUnits = BigInt(digits || "0");
+  } else {
+    throw new Error(`${label} must be a decimal string or bigint base units.`);
+  }
+
+  if (baseUnits < 0n) {
+    throw new Error(`${label} cannot be negative.`);
+  }
+  if (!options?.allowZero && baseUnits === 0n) {
+    throw new Error(`${label} must be greater than zero.`);
+  }
+  if (baseUnits > I128_MAX || baseUnits < I128_MIN) {
+    throw new Error(`${label} exceeds the maximum supported value.`);
+  }
+  return baseUnits;
+}
+
+const SUBMIT_CONFIRM_TIMEOUT_MS = 90_000;
+
+function errorText(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  try {
+    return String(error);
+  } catch {
+    return "";
+  }
+}
+
+function isNetworkGuardMessage(text: string): boolean {
+  return /^(?:network mismatch|signing cancelled):/i.test(text.trim());
+}
+
+function isWalletRejection(text: string): boolean {
+  return /\b(?:rejected|declined|denied|cancell?ed)\b/i.test(text);
+}
+
+const TX_RESULT_SWITCH_NAMES: Record<number, string> = {
+  1: "txFeeBumpInnerSuccess",
+  "-13": "txFeeBumpInnerFailed",
+  0: "txSuccess",
+  "-1": "txFailed",
+  "-2": "txTooEarly",
+  "-3": "txTooLate",
+  "-4": "txMissingOperation",
+  "-5": "txBadSeq",
+  "-6": "txBadAuth",
+  "-7": "txInsufficientBalance",
+  "-8": "txNoAccount",
+  "-9": "txInsufficientFee",
+  "-10": "txBadAuthExtra",
+  "-11": "txInternalError",
+  "-12": "txNotSupported",
+  "-14": "txBadSponsorship",
+  "-15": "txBadMinSeqAgeOrGap",
+  "-16": "txMalformed",
+  "-17": "txSorobanInvalid",
+};
+
+function decodeResultSwitchFromBase64(value: string): string | null {
+  try {
+    const binary = atob(value);
+    if (binary.length < 12) return null;
+    let switchValue = 0;
+    for (let i = 8; i < 12; i++) {
+      switchValue = (switchValue << 8) | binary.charCodeAt(i);
+    }
+    return TX_RESULT_SWITCH_NAMES[switchValue] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function decodeResultXdr(value: unknown): string | null {
+  if (!value) return null;
+  if (typeof value === "string") {
+    const fallback = decodeResultSwitchFromBase64(value);
+    if (fallback) return fallback;
+  }
+  try {
+    let decoded: unknown = value;
+    if (typeof value === "string") {
+      const resultType = (
+        xdr as unknown as {
+          TransactionResult?: {
+            fromXDR: (input: string, encoding: string) => unknown;
+          };
+        }
+      ).TransactionResult;
+      if (!resultType?.fromXDR) return null;
+      decoded = resultType.fromXDR(value, "base64");
+    }
+    const holder = decoded as {
+      result?: () => { switch?: () => { name?: string } };
+    };
+    if (typeof holder?.result !== "function") return null;
+    const code = holder.result().switch?.().name;
+    return typeof code === "string" ? code : null;
+  } catch {
+    return null;
+  }
+}
+
+function receiptResultCode(receipt: unknown): string | null {
+  if (!receipt || typeof receipt !== "object") return null;
+  const holder = receipt as Record<string, unknown>;
+  if (typeof holder.resultCode === "string") return holder.resultCode;
+  if (holder.resultXdr) {
+    const decoded = decodeResultXdr(holder.resultXdr);
+    if (decoded) return decoded;
+    if (typeof holder.resultXdr === "string") {
+      const trimmed = holder.resultXdr.trim();
+      if (trimmed && trimmed.length <= 80 && !/^[A-Za-z0-9+/=]+$/.test(trimmed)) {
+        return trimmed;
+      }
+    }
+  }
+  if (typeof holder.result === "string") return holder.result;
+  return null;
+}
+
+function sendErrorResultCode(value: unknown): string | null {
+  const decoded = decodeResultXdr(value);
+  if (decoded) return decoded;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed && trimmed.length <= 120 && !/[\n{}]/.test(trimmed)) return trimmed;
+  }
+  return null;
+}
+
+interface SubmissionContext {
+  pk: string;
+  contractId: string;
+  method: string;
+  args: xdr.ScVal[];
+  label: string;
+  meta?: ToastMeta;
+  opKind?: OpKind;
+  opKey?: string;
+  hash?: string;
+  acceptedHash?: string;
+  acceptedPending?: boolean;
+  signedXdr?: string;
+  result?: unknown;
+}
+
 export function useEscrow() {
   const { publicKey, connect, sign } = useWallet();
   const { start: startToast, update: updateToast } = useToasts();
   const [pendingOps, setPendingOps] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [lastFailure, setLastFailure] = useState<FailureInfo | null>(null);
+  const [submissionError, setSubmissionError] = useState<SubmissionError | null>(null);
   // Source of truth for in-flight ops; the state mirrors it for rendering, and
   // the ref stays current inside async callbacks (e.g. the poll in JobDetail).
   const pendingRef = useRef<Set<string>>(new Set());
+  const lastSubmissionRef = useRef<SubmissionContext | null>(null);
+  const retryingRef = useRef(false);
+  const activeOpsRef = useRef<Array<{ kind: OpKind; key: string }>>([]);
+  const pollControllersRef = useRef<Set<AbortController>>(new Set());
+
+  useEffect(() => {
+    const controllers = pollControllersRef.current;
+    return () => {
+      for (const controller of controllers) controller.abort();
+      controllers.clear();
+    };
+  }, []);
 
   const syncPending = useCallback(() => {
     setPendingOps([...pendingRef.current]);
@@ -177,22 +437,32 @@ export function useEscrow() {
       syncPending();
       setError(null);
       setLastFailure(null);
+      setSubmissionError(null);
+      const activeOp = { kind, key };
+      activeOpsRef.current.push(activeOp);
       try {
         const pk = publicKey ?? (await connect());
         if (!pk) throw new Error("Wallet not connected");
         return await fn(pk);
       } catch (e) {
         // openDispute can fail in either escrow or dispute; preserve the actual source.
-        const contract = e instanceof ContractCallError
+        const contract: ContractErrorContract = e instanceof ContractCallError
           ? e.contract
-          : kind === "rate" ? "reputation" : "escrow";
+          : e instanceof SubmissionError && e.contractCode !== undefined && e.contractCode !== null
+            ? kind === "rate" ? "reputation" : "escrow"
+            : kind === "rate" ? "reputation" : "escrow";
         setError(friendlyError(e, contract));
         setLastFailure({
           kind,
-          code: parseContractErrorCode(e instanceof Error ? e.message : String(e)),
+          code: e instanceof SubmissionError
+            ? e.contractCode ?? parseContractErrorCode(e.message)
+            : parseContractErrorCode(e instanceof Error ? e.message : String(e)),
         });
+        if (e instanceof SubmissionError) setSubmissionError(e);
         return undefined;
       } finally {
+        const index = activeOpsRef.current.lastIndexOf(activeOp);
+        if (index >= 0) activeOpsRef.current.splice(index, 1);
         pendingRef.current.delete(id);
         syncPending();
       }
@@ -244,7 +514,7 @@ export function useEscrow() {
    * carries the mapped contract-error message (the same one the inline error
    * shows) and the error still propagates to `run`.
    */
-  const submit = useCallback(
+  const executeSubmit = useCallback(
     async (
       pk: string,
       contractId: string,
@@ -252,57 +522,415 @@ export function useEscrow() {
       args: xdr.ScVal[],
       label: string,
       meta?: ToastMeta,
+      opInfo?: { kind?: OpKind; key?: string },
     ): Promise<SubmitResult> => {
+      const contract: ContractErrorContract =
+        contractId === CONTRACT_ADDRESSES.reputation
+          ? "reputation"
+          : contractId === CONTRACT_ADDRESSES.dispute
+            ? "dispute"
+            : "escrow";
+      const activeOp = opInfo ? undefined : activeOpsRef.current[activeOpsRef.current.length - 1];
+      const context: SubmissionContext = {
+        pk,
+        contractId,
+        method,
+        args,
+        label,
+        meta,
+        opKind: opInfo?.kind ?? activeOp?.kind,
+        opKey: opInfo?.key ?? activeOp?.key,
+      };
+      lastSubmissionRef.current = context;
       const toastId = startToast(`Building ${label} transaction…`, meta);
+
       try {
-        const built = await buildContractCall(pk, contractId, method, args);
+        let built: Awaited<ReturnType<typeof buildContractCall>>;
+        try {
+          built = await buildContractCall(pk, contractId, method, args);
+        } catch (e) {
+          const raw = errorText(e);
+          const code = parseContractErrorCode(raw);
+          const friendly = friendlyError(e, contract);
+          throw new SubmissionError("simulation", friendly, {
+            retryable: true,
+            contractCode: code,
+            cause: e,
+          });
+        }
         const txHash = getTransactionHashFromXdr(built.xdr);
+        context.hash = txHash ?? undefined;
+        context.result = built.result;
         updateToast(toastId, "signing", `Awaiting signature for ${label}…`, undefined, built.xdr, meta);
 
-        let confirmedHash: string;
+        let signed: string;
         try {
-          const signed = await sign(built.xdr);
-          const tx = TransactionBuilder.fromXDR(signed, networkPassphrase);
-          const sent = await server.sendTransaction(tx);
-          if (sent.status === "ERROR") {
-            throw new Error(`Transaction rejected: ${JSON.stringify(sent.errorResult)}`);
+          signed = await sign(built.xdr);
+        } catch (e) {
+          const raw = errorText(e);
+          if (isNetworkGuardMessage(raw)) {
+            throw new SubmissionError("signing", raw.trim(), {
+              retryable: true,
+              hash: txHash ?? undefined,
+              cause: e,
+            });
           }
-          confirmedHash = sent.hash;
-          const receipt = await pollTransaction(sent.hash);
-          if (receipt.status !== SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
-            throw new Error(`Transaction ${sent.hash} failed (${receipt.status})`);
-          }
-        } catch (signErr) {
-          // If extension signing failed or was bypassed, check if submitted via mobile wallet (SEP-0007 fallback)
-          if (txHash) {
-            try {
-              const mobileReceipt = await pollTransaction(txHash, 2, 1000);
-              if (mobileReceipt.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
-                confirmedHash = txHash;
-              } else {
-                throw signErr;
-              }
-            } catch {
-              throw signErr;
-            }
-          } else {
-            throw signErr;
-          }
+          const rejected = isWalletRejection(raw);
+          const kind: SubmissionFailureKind = rejected ? "rejected" : "signing";
+          const friendly = rejected
+            ? "The wallet request was cancelled."
+            : friendlyError(e, contract);
+          throw new SubmissionError(kind, friendly, {
+            retryable: true,
+            hash: txHash ?? undefined,
+            cause: e,
+          });
+        }
+        context.signedXdr = signed;
+
+        let tx: ReturnType<typeof TransactionBuilder.fromXDR>;
+        try {
+          tx = TransactionBuilder.fromXDR(signed, networkPassphrase);
+        } catch (e) {
+          throw new SubmissionError(
+            "assembly",
+            "The signed transaction could not be prepared for submission.",
+            { retryable: true, hash: txHash ?? undefined, signedXdr: signed, cause: e },
+          );
         }
 
-        updateToast(toastId, "confirmed", `${label} confirmed`, confirmedHash, undefined, meta);
-        // The return value does not survive submission, so use the simulated one.
-        return { hash: confirmedHash, result: built.result };
+        let sent: Awaited<ReturnType<typeof server.sendTransaction>>;
+        try {
+          sent = await server.sendTransaction(tx);
+        } catch (e) {
+          const reason = errorText(e);
+          throw new SubmissionError(
+            "network",
+            `Transaction was signed but could not be submitted to the network (${reason}). Check the transaction status before retrying.`,
+            {
+              retryable: true,
+              hash: txHash ?? undefined,
+              signedXdr: signed,
+              cause: e,
+            },
+          );
+        }
+
+        const sendStatus = String((sent as { status?: unknown }).status ?? "").toUpperCase();
+        const responseHash = (sent as { hash?: unknown }).hash;
+        const acceptedHash =
+          typeof responseHash === "string" && responseHash
+            ? responseHash
+            : txHash ?? undefined;
+
+        if (sendStatus === "ERROR") {
+          const errorResult = (sent as { errorResult?: unknown }).errorResult;
+          const rawError =
+            typeof errorResult === "string"
+              ? errorResult
+              : errorResult !== undefined
+                ? JSON.stringify(errorResult)
+                : "";
+          const contractCode = parseContractErrorCode(rawError);
+          const resultCode = sendErrorResultCode(errorResult);
+          const message =
+            contractCode !== null
+              ? friendlyError(rawError, contract)
+              : resultCode
+                ? `Transaction rejected by the network (${resultCode}).`
+                : "Transaction rejected by the network.";
+          throw new SubmissionError("send-error", message, {
+            retryable: true,
+            hash: acceptedHash,
+            signedXdr: signed,
+            resultCode: resultCode ?? undefined,
+            contractCode,
+          });
+        }
+
+        if (sendStatus === "TRY_AGAIN_LATER") {
+          throw new SubmissionError(
+            "try-again-later",
+            "The network is busy and did not accept this transaction. Retry in a moment.",
+            {
+              retryable: true,
+              hash: txHash ?? undefined,
+              signedXdr: signed,
+            },
+          );
+        }
+
+        if (sendStatus !== "PENDING" && sendStatus !== "DUPLICATE") {
+          const resultCode = sendStatus || "UNKNOWN";
+          throw new SubmissionError(
+            "send-error",
+            `Transaction was not accepted by the network (${resultCode}).`,
+            {
+              retryable: true,
+              hash: acceptedHash,
+              signedXdr: signed,
+              resultCode,
+            },
+          );
+        }
+
+        if (!acceptedHash) {
+          throw new SubmissionError(
+            "send-error",
+            "The network accepted the transaction but did not return a transaction hash.",
+            { retryable: true, signedXdr: signed },
+          );
+        }
+
+        context.acceptedHash = acceptedHash;
+        context.acceptedPending = true;
+        context.hash = acceptedHash;
+
+        const controller = new AbortController();
+        pollControllersRef.current.add(controller);
+        let receipt: Awaited<ReturnType<typeof pollTransaction>>;
+        try {
+          receipt = await pollTransaction(acceptedHash, 15, 1500, {
+            backoffFactor: 2,
+            maxDelayMs: 10000,
+            timeoutMs: SUBMIT_CONFIRM_TIMEOUT_MS,
+            signal: controller.signal,
+          });
+        } catch (e) {
+          if (e instanceof SubmissionError && e.kind === "poll-timeout") {
+            throw new SubmissionError(
+              "poll-timeout",
+              `Transaction ${acceptedHash} was submitted but confirmation timed out. Retry the confirmation check before resubmitting.`,
+              {
+                retryable: true,
+                hash: acceptedHash,
+                signedXdr: signed,
+                cause: e,
+              },
+            );
+          }
+          if (e instanceof SubmissionError && e.kind === "network") {
+            throw new SubmissionError(
+              "network",
+              `Lost connection while confirming transaction ${acceptedHash}: ${e.message}. Retry the confirmation check before resubmitting.`,
+              {
+                retryable: true,
+                hash: acceptedHash,
+                signedXdr: signed,
+                cause: e,
+              },
+            );
+          }
+          if (e instanceof Error && e.name === "AbortError") {
+            throw new SubmissionError(
+              "network",
+              `Confirmation polling for transaction ${acceptedHash} was cancelled.`,
+              {
+                retryable: true,
+                hash: acceptedHash,
+                signedXdr: signed,
+                cause: e,
+              },
+            );
+          }
+          const message = errorText(e);
+          throw new SubmissionError(
+            "network",
+            `Lost connection while confirming transaction ${acceptedHash}: ${message}. Retry the confirmation check before resubmitting.`,
+            {
+              retryable: true,
+              hash: acceptedHash,
+              signedXdr: signed,
+              cause: e,
+            },
+          );
+        } finally {
+          pollControllersRef.current.delete(controller);
+        }
+
+        const receiptStatus = String(receipt.status);
+        if (receiptStatus === "SUCCESS") {
+          context.acceptedPending = false;
+          setSubmissionError(null);
+          lastSubmissionRef.current = null;
+          updateToast(toastId, "confirmed", `${label} confirmed`, acceptedHash, undefined, meta);
+          return { hash: acceptedHash, result: built.result };
+        }
+
+        if (receiptStatus === "FAILED") {
+          const resultCode = receiptResultCode(receipt);
+          context.acceptedPending = false;
+          throw new SubmissionError(
+            "transaction-failed",
+            resultCode
+              ? `Transaction ${acceptedHash} failed on-chain (${resultCode}).`
+              : `Transaction ${acceptedHash} failed on-chain (FAILED).`,
+            {
+              retryable: false,
+              hash: acceptedHash,
+              signedXdr: signed,
+              resultCode: resultCode ?? "FAILED",
+            },
+          );
+        }
+
+        throw new SubmissionError(
+          "poll-timeout",
+          `Transaction ${acceptedHash} is not confirmed yet (${receiptStatus}). Retry the confirmation check before resubmitting.`,
+          {
+            retryable: true,
+            hash: acceptedHash,
+            signedXdr: signed,
+            resultCode: receiptStatus,
+          },
+        );
       } catch (e) {
-        const contract = contractId === CONTRACT_ADDRESSES.reputation
-          ? "reputation"
-          : contractId === CONTRACT_ADDRESSES.dispute ? "dispute" : "escrow";
-        updateToast(toastId, "failed", friendlyError(e, contract), undefined, undefined, meta);
-        throw new ContractCallError(e, contract);
+        const classified =
+          e instanceof SubmissionError
+            ? e
+            : new SubmissionError("simulation", friendlyError(e, contract), {
+                retryable: true,
+                cause: e,
+                contractCode: parseContractErrorCode(errorText(e)),
+              });
+        if (classified.hash) context.hash = classified.hash;
+        if (classified.signedXdr) context.signedXdr = classified.signedXdr;
+        lastSubmissionRef.current = context;
+        setSubmissionError(classified);
+        updateToast(toastId, "failed", friendlyError(classified, contract), undefined, undefined, meta);
+        throw classified;
       }
     },
     [sign, startToast, updateToast],
   );
+
+  const submit = useCallback(
+    (
+      pk: string,
+      contractId: string,
+      method: string,
+      args: xdr.ScVal[],
+      label: string,
+      meta?: ToastMeta,
+    ): Promise<SubmitResult> => executeSubmit(pk, contractId, method, args, label, meta),
+    [executeSubmit],
+  );
+
+  /**
+   * Retry the last failed submission. If the transaction hash was already
+   * accepted by the network, this only resumes confirmation polling on that
+   * same hash (no duplicate broadcast). Otherwise it rebuilds the call with a
+   * fresh simulation/sequence/fee before signing and submitting again.
+   */
+  const retryLastSubmission = useCallback(async (): Promise<SubmitResult | undefined> => {
+    const ctx = lastSubmissionRef.current;
+    if (!ctx || retryingRef.current) return undefined;
+    retryingRef.current = true;
+    setError(null);
+    setLastFailure(null);
+    setSubmissionError(null);
+    try {
+      if (ctx.acceptedHash && ctx.acceptedPending) {
+        const acceptedHash = ctx.acceptedHash;
+        const toastId = startToast(`Checking ${ctx.label} confirmation…`, ctx.meta);
+        try {
+          const receipt = await pollTransaction(acceptedHash, 5, 1000, {
+            backoffFactor: 2,
+            maxDelayMs: 8000,
+            timeoutMs: 30_000,
+          });
+          const receiptStatus = String(receipt.status);
+          if (receiptStatus === "SUCCESS") {
+            ctx.acceptedPending = false;
+            lastSubmissionRef.current = null;
+            setSubmissionError(null);
+            updateToast(toastId, "confirmed", `${ctx.label} confirmed`, acceptedHash, undefined, ctx.meta);
+            return { hash: acceptedHash, result: ctx.result };
+          }
+          if (receiptStatus === "FAILED") {
+            const resultCode = receiptResultCode(receipt);
+            ctx.acceptedPending = false;
+            throw new SubmissionError(
+              "transaction-failed",
+              resultCode
+                ? `Transaction ${acceptedHash} failed on-chain (${resultCode}).`
+                : `Transaction ${acceptedHash} failed on-chain (FAILED).`,
+              {
+                retryable: false,
+                hash: acceptedHash,
+                signedXdr: ctx.signedXdr,
+                resultCode: resultCode ?? "FAILED",
+              },
+            );
+          }
+          throw new SubmissionError(
+            "poll-timeout",
+            `Transaction ${acceptedHash} is still not confirmed (${receiptStatus}).`,
+            {
+              retryable: true,
+              hash: acceptedHash,
+              signedXdr: ctx.signedXdr,
+              resultCode: receiptStatus,
+            },
+          );
+        } catch (e) {
+          const classified =
+            e instanceof SubmissionError
+              ? e
+              : new SubmissionError(
+                  "network",
+                  `Could not confirm transaction ${acceptedHash}: ${errorText(e)}`,
+                  { retryable: true, hash: acceptedHash, signedXdr: ctx.signedXdr, cause: e },
+                );
+          lastSubmissionRef.current = ctx;
+          setSubmissionError(classified);
+          setError(classified.message);
+          setLastFailure({
+            kind: ctx.opKind ?? "release",
+            code: classified.contractCode ?? parseContractErrorCode(classified.message),
+          });
+          updateToast(toastId, "failed", classified.message, undefined, undefined, ctx.meta);
+          return undefined;
+        }
+      }
+
+      try {
+        const result = await executeSubmit(
+          ctx.pk,
+          ctx.contractId,
+          ctx.method,
+          ctx.args,
+          ctx.label,
+          ctx.meta,
+          { kind: ctx.opKind, key: ctx.opKey },
+        );
+        setError(null);
+        setLastFailure(null);
+        setSubmissionError(null);
+        return result;
+      } catch (e) {
+        const classified =
+          e instanceof SubmissionError
+            ? e
+            : new SubmissionError("simulation", friendlyError(e), { cause: e });
+        setSubmissionError(classified);
+        const contract: ContractErrorContract =
+          ctx.contractId === CONTRACT_ADDRESSES.reputation
+            ? "reputation"
+            : ctx.contractId === CONTRACT_ADDRESSES.dispute
+              ? "dispute"
+              : "escrow";
+        setError(friendlyError(classified, contract));
+        setLastFailure({
+          kind: ctx.opKind ?? "release",
+          code: classified.contractCode ?? parseContractErrorCode(classified.message),
+        });
+        return undefined;
+      }
+    } finally {
+      retryingRef.current = false;
+    }
+  }, [executeSubmit, startToast, updateToast]);
 
   /** Read a single escrow (view). No wallet needed; rejects with a typed error. */
   const getEscrow = useCallback(
@@ -318,13 +946,29 @@ export function useEscrow() {
   /**
    * Create an escrow and immediately fund it, paying in `token` (a SAC address).
    * Returns the id and the fund hash.
+   *
+   * Milestone amounts are base units (bigint) or strict decimal strings parsed
+   * against the token's configured decimals (issue #499).
    */
   const createAndFund = useCallback(
-    (freelancer: string, token: string, milestones: MilestoneInput[], expiry: bigint) =>
+    (
+      freelancer: string,
+      token: string,
+      milestones: Array<{ amount: AmountInput; deadline?: bigint }>,
+      expiry: bigint,
+      options?: { onCreated?: (progress: CreateAndFundProgress) => void | Promise<void> },
+    ) =>
       run("create", freelancer, async (pk): Promise<CreateAndFundResult> => {
         const escrow = CONTRACT_ADDRESSES.escrow;
         const asset = assetForContractId(token);
-        const total = milestones.reduce((sum, m) => sum + m.amount, 0n);
+        const decimals = resolveAssetDecimals(token);
+        const parsedMilestones: MilestoneInput[] = milestones.map((m, index) => ({
+          amount: parseAmountInput(m.amount, decimals, {
+            label: `Milestone ${index + 1} amount`,
+          }),
+          deadline: m.deadline ?? 0n,
+        }));
+        const total = parsedMilestones.reduce((sum, m) => sum + m.amount, 0n);
         const meta: ToastMeta | undefined = asset
           ? {
               assetSymbol: asset.symbol,
@@ -341,16 +985,31 @@ export function useEscrow() {
             scAddress(pk),
             scAddress(freelancer),
             scAddress(token),
-            milestonesToScVal(milestones),
+            milestonesToScVal(parsedMilestones),
             scU64(expiry),
           ],
           "create escrow",
           meta,
         );
         const id = BigInt(created.result as bigint | number | string);
+        // Persist the created escrow before funding so a failed or interrupted
+        // fund can resume without creating a second escrow (issue #509).
+        await options?.onCreated?.({ id, createHash: created.hash });
         const funded = await submit(pk, escrow, "fund", [scU64(id)], "fund escrow", meta);
-        return { id, hash: funded.hash };
+        return { id, hash: funded.hash, createHash: created.hash };
       }),
+    [run, submit],
+  );
+
+  /**
+   * Fund an already-created escrow (issue #509 resume path). Never creates a
+   * second escrow; callers verify the escrow is still `Created` before calling.
+   */
+  const fundEscrow = useCallback(
+    (escrowId: bigint, meta?: ToastMeta) =>
+      run("fund", `${escrowId}`, (pk) =>
+        submit(pk, CONTRACT_ADDRESSES.escrow, "fund", [scU64(escrowId)], "fund escrow", meta),
+      ),
     [run, submit],
   );
 
@@ -402,12 +1061,13 @@ export function useEscrow() {
    * handed back so the caller can record it against the off-chain row.
    */
   const openDispute = useCallback(
-    (escrowId: bigint, reason: string) =>
+    (escrowId: bigint, reason: string, options?: OpenDisputeOptions) =>
       run("dispute", `${escrowId}`, async (pk): Promise<OpenDisputeResult> => {
-        await submit(pk, CONTRACT_ADDRESSES.escrow, "open_dispute", [
+        const opened = await submit(pk, CONTRACT_ADDRESSES.escrow, "open_dispute", [
           scU64(escrowId),
           scAddress(pk),
         ], "open dispute");
+        await options?.onOpened?.({ openTxHash: opened.hash });
         const raised = await submit(pk, CONTRACT_ADDRESSES.dispute, "raise", [
           scU64(escrowId),
           scAddress(CONTRACT_ADDRESSES.escrow),
@@ -418,6 +1078,29 @@ export function useEscrow() {
         // the contract's return value does not survive submission, and it is the
         // only way to learn the id without waiting for the indexer to see the
         // `raised` event.
+        const disputeId = BigInt(raised.result as bigint | number | string);
+        await options?.onRaised?.({ raiseTxHash: raised.hash, disputeId });
+        return {
+          hash: raised.hash,
+          disputeId,
+        };
+      }),
+    [run, submit],
+  );
+
+  /**
+   * Raise an on-chain dispute for an escrow that is already `Disputed`
+   * (issue #509 resume path after `open_dispute` confirmed but `raise` failed).
+   */
+  const raiseDispute = useCallback(
+    (escrowId: bigint, reason: string) =>
+      run("dispute", `${escrowId}`, async (pk): Promise<OpenDisputeResult> => {
+        const raised = await submit(pk, CONTRACT_ADDRESSES.dispute, "raise", [
+          scU64(escrowId),
+          scAddress(CONTRACT_ADDRESSES.escrow),
+          scAddress(pk),
+          scString(reason),
+        ], "raise dispute");
         return {
           hash: raised.hash,
           disputeId: BigInt(raised.result as bigint | number | string),
@@ -476,6 +1159,57 @@ export function useEscrow() {
   );
 
   /**
+   * The client reclaims one overdue milestone's unreleased remainder.
+   *
+   * `escrow.reclaim_milestone(escrow_id, milestone_index)` requires the client's
+   * auth on-chain and rejects the call unless the escrow is still `Active`, the
+   * milestone has not been released, and that milestone's own `deadline` has
+   * passed (`NotExpired` before then, and for a milestone with no deadline).
+   * Only `amount - released_amount` is refunded — anything already released
+   * stays with the freelancer — and the milestone is retired so the remainder
+   * can never be paid out later. Reclaiming the last outstanding milestone moves
+   * the escrow to `Refunded`.
+   */
+  const reclaimMilestone = useCallback(
+    (escrowId: bigint, milestoneIndex: number, meta?: ToastMeta) =>
+      run("reclaim", `${escrowId}:${milestoneIndex}`, (pk) =>
+        submit(
+          pk,
+          CONTRACT_ADDRESSES.escrow,
+          "reclaim_milestone",
+          [scU64(escrowId), scU32(milestoneIndex)],
+          "reclaim milestone",
+          meta,
+        ),
+      ),
+    [run, submit],
+  );
+
+  /**
+   * The client closes an unfunded `Created` escrow before any money moves.
+   *
+   * `escrow.cancel(escrow_id)` requires the client's auth on-chain and rejects
+   * every status but `Created` (`InvalidStatus`), so it can never strand funds.
+   * On success the escrow becomes `Cancelled`; the terms stay readable through
+   * `get` for audit. This is the on-chain half of withdrawing a draft job —
+   * `cancelJob()` in lib/api only moves the off-chain row.
+   */
+  const cancelEscrow = useCallback(
+    (escrowId: bigint, meta?: ToastMeta) =>
+      run("cancel", `${escrowId}`, (pk) =>
+        submit(
+          pk,
+          CONTRACT_ADDRESSES.escrow,
+          "cancel",
+          [scU64(escrowId)],
+          "cancel escrow",
+          meta,
+        ),
+      ),
+    [run, submit],
+  );
+
+  /**
    * Rate the counterparty once the escrow is completed.
    *
    * `reputation.submit(rater, ratee, escrow_id, score)` verifies on-chain that
@@ -523,30 +1257,66 @@ export function useEscrow() {
     [runRead],
   );
 
-  /** Read the configured arbitrator panel (view). */
+  /**
+   * Read the configured arbitrator panel (view).
+   *
+   * RPC/decoding errors reject (#518): callers must distinguish "the panel is
+   * empty" from "the panel could not be read" and must not enable votes on a
+   * fabricated list.
+   */
   const getArbitrators = useCallback(
     () =>
       runRead(async () => {
-        try {
-          const res = await readContract<unknown[]>(CONTRACT_ADDRESSES.dispute, "arbitrators", []);
-          return (res || []).map((addr) => String(addr));
-        } catch {
-          return [];
+        const res = await readContract<unknown[]>(CONTRACT_ADDRESSES.dispute, "arbitrators", []);
+        if (!Array.isArray(res)) {
+          throw new ContractReadError("unknown", "dispute.arbitrators() did not return a list");
         }
+        return res.map((addr) => String(addr));
       }),
     [runRead],
   );
 
-  /** Read the required panel approval threshold (view). */
+  /**
+   * Read the required panel approval threshold (view). Errors reject instead of
+   * falling back to a threshold of 1 (#518).
+   */
   const getDisputeThreshold = useCallback(
     () =>
       runRead(async () => {
-        try {
-          const res = await readContract<number | bigint>(CONTRACT_ADDRESSES.dispute, "threshold", []);
-          return Number(res);
-        } catch {
-          return 1;
+        const res = await readContract<number | bigint>(
+          CONTRACT_ADDRESSES.dispute,
+          "threshold",
+          [],
+        );
+        const threshold = Number(res);
+        if (!Number.isInteger(threshold) || threshold < 0) {
+          throw new ContractReadError(
+            "unknown",
+            "dispute.threshold() did not return a non-negative integer",
+          );
         }
+        return threshold;
+      }),
+    [runRead],
+  );
+
+  /** Read the current panel version (view). */
+  const getPanelVersion = useCallback(
+    () =>
+      runRead(async () => {
+        const res = await readContract<number | bigint>(
+          CONTRACT_ADDRESSES.dispute,
+          "panel_version",
+          [],
+        );
+        const version = Number(res);
+        if (!Number.isInteger(version) || version < 0) {
+          throw new ContractReadError(
+            "unknown",
+            "dispute.panel_version() did not return a non-negative integer",
+          );
+        }
+        return version;
       }),
     [runRead],
   );
@@ -581,25 +1351,56 @@ export function useEscrow() {
     [run, submit],
   );
 
+  /**
+   * Finalize a dispute once the panel threshold has approved a split
+   * (issue #512). `arbitrate` checks the approvals on-chain and then moves the
+   * escrow to Completed/Refunded through the dispute contract.
+   */
+  const resolveDispute = useCallback(
+    (disputeId: bigint, clientShare: bigint, freelancerShare: bigint, meta?: ToastMeta) =>
+      run("resolve", `${disputeId}`, (pk) =>
+        submit(
+          pk,
+          CONTRACT_ADDRESSES.dispute,
+          "arbitrate",
+          [scU64(disputeId), scI128(clientShare), scI128(freelancerShare)],
+          "finalize dispute",
+          meta,
+        ),
+      ),
+    [run, submit],
+  );
+
   return {
     createAndFund,
+    fundEscrow,
     releaseMilestone,
     releasePartial,
     openDispute,
+    raiseDispute,
     approveDisputeSplit,
+    resolveDispute,
     reclaimDisputed,
     reclaimExpired,
+    reclaimMilestone,
+    cancelEscrow,
     submitRating,
     getEscrow,
     getDisputeDeadline,
     getReputation,
     getArbitrators,
     getDisputeThreshold,
+    getPanelVersion,
     getDisputeRecord,
     pendingOps,
     isPending,
     hasPendingWrite,
     error,
     lastFailure,
+    submissionError,
+    lastSubmissionError: submissionError,
+    retryLastSubmission,
+    resubmitLastSubmission: retryLastSubmission,
+    retrySubmission: retryLastSubmission,
   };
 }

@@ -24,14 +24,19 @@
  *   off-chain row, which is where the reason is kept for the panel to read.
  * - Each unreleased milestone shows its deadline and whether it has passed, so
  *   the reminder is visible where the work is released, not only on the
- *   Dashboard panel (issue #74).
+ *   Dashboard panel (issue #74). Once it has passed, the client can reclaim just
+ *   that milestone's unreleased remainder (`reclaim_milestone`, issue #402) —
+ *   behind a confirmation, because the refund is irreversible.
+ * - An unfunded `Created` escrow can be cancelled on-chain by its client
+ *   (`escrow.cancel`, issue #402). That is a different action from the off-chain
+ *   `POST /api/jobs/:id/cancel` the Dashboard uses for a draft job.
  * - Reading is public (issue #108): the escrow view is simulated from the
  *   read-only source, so a shared /jobs/:id link renders with no wallet
  *   connected — only release/dispute/reclaim/rate need one. A read failure is
  *   reported as "not found" or "unavailable" rather than blaming the id.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import Layout from "../components/Layout";
 import StatusBadge from "../components/StatusBadge";
@@ -50,23 +55,40 @@ import { assetForContractId, formatAmount, fromBaseUnits, toBaseUnits } from "..
 import {
   asReadError,
   describeReadFailure,
-  type ContractReadError,
+  ContractReadError,
 } from "../lib/errors";
 import {
   authenticate,
   createDispute,
+  fetchDisputeApprovals,
+  fetchDisputeEconomics,
   fetchJobByEscrow,
   fetchJob,
   linkDisputeId,
+  requestDisputeResolve,
   submitRating as recordRating,
   uploadJobMilestoneDeliverable,
+  replaceJobMilestoneDeliverable,
   type DeliverableApi,
+  type DisputeApprovalsApi,
+  type DisputeEconomicsApi,
   type JobApi,
 } from "../lib/api";
-import { formatDeadline, formatRemaining, secondsUntil } from "../lib/time";
-import { parseEscrowId } from "../lib/escrowId";
+import { formatDateTime, formatDeadline, formatRemaining, secondsUntil } from "../lib/time";
+import { parseEscrowId, parseOnChainDisputeId } from "../lib/escrowId";
+import {
+  DEFAULT_RECOVERY_TTL_MS,
+  RECOVERY_SCHEMA_VERSION,
+  clearPendingDispute,
+  readDisputeResolution,
+  readPendingDispute,
+  saveDisputeResolution,
+  savePendingDispute,
+  type PendingDisputeRecord,
+} from "../lib/recovery";
 
 const POLL_MS = 5_000;
+const MAX_POLL_MS = 60_000;
 
 /** `ReputationError::AlreadyRated` (contracts/reputation/src/lib.rs). */
 const ALREADY_RATED = 5;
@@ -79,13 +101,85 @@ const MIN_REASON = 10;
 
 const SCORES = [1, 2, 3, 4, 5];
 
+/** Mirrors the deliverable size limit enforced by the API (`sanitizeDeliverable`). */
+const MAX_DELIVERABLE_BYTES = 5 * 1024 * 1024;
+const DELIVERABLE_TOO_LARGE_MESSAGE =
+  "Deliverable file is too large. The maximum size is 5 MB.";
+
+function abortError(): Error {
+  if (typeof DOMException !== "undefined") {
+    return new DOMException("Upload cancelled", "AbortError");
+  }
+  const err = new Error("Upload cancelled");
+  err.name = "AbortError";
+  return err;
+}
+
+function readFileAsDataUrlWithProgress(
+  file: File,
+  onProgress: (percent: number) => void,
+  signal: AbortSignal,
+  registerReader: (reader: FileReader | null) => void,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (file.size > MAX_DELIVERABLE_BYTES) {
+      reject(new Error(DELIVERABLE_TOO_LARGE_MESSAGE));
+      return;
+    }
+    if (signal.aborted) {
+      reject(abortError());
+      return;
+    }
+    const reader = new FileReader();
+    registerReader(reader);
+
+    const cleanup = () => {
+      signal.removeEventListener("abort", handleAbort);
+      registerReader(null);
+    };
+    const handleAbort = () => {
+      try {
+        reader.abort();
+      } catch {
+        // The reader may already have settled.
+      }
+      cleanup();
+      reject(abortError());
+    };
+    signal.addEventListener("abort", handleAbort, { once: true });
+
+    reader.onprogress = (event) => {
+      if (!signal.aborted && event.lengthComputable && event.total > 0) {
+        onProgress(Math.min(100, Math.round((event.loaded / event.total) * 100)));
+      }
+    };
+    reader.onload = () => {
+      cleanup();
+      if (signal.aborted) {
+        reject(abortError());
+        return;
+      }
+      resolve(String(reader.result ?? ""));
+    };
+    reader.onerror = () => {
+      cleanup();
+      reject(reader.error ?? new Error("Failed to read file"));
+    };
+    reader.onabort = () => {
+      cleanup();
+      reject(abortError());
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 /**
  * JobDetail is keyed by the on-chain escrow id; the reputation API keys a rating
  * on the off-chain job id, so resolve one to the other directly via by-escrow API (issue #173, #252).
  */
-async function findJobIdByEscrow(escrowId: bigint): Promise<string | null> {
+async function findJobIdByEscrow(escrowId: bigint, address?: string): Promise<string | null> {
   try {
-    const job = await fetchJobByEscrow(escrowId);
+    const job = await fetchJobByEscrow(escrowId, address);
     return job?.id ?? null;
   } catch {
     return null;
@@ -99,13 +193,18 @@ export default function JobDetail() {
     releaseMilestone,
     releasePartial,
     openDispute,
+    raiseDispute,
     approveDisputeSplit,
+    resolveDispute,
     reclaimDisputed,
     reclaimExpired,
+    reclaimMilestone,
+    cancelEscrow,
     submitRating,
     getDisputeDeadline,
     getArbitrators,
     getDisputeThreshold,
+    getPanelVersion,
     getDisputeRecord,
     isPending,
     hasPendingWrite,
@@ -126,11 +225,31 @@ export default function JobDetail() {
   // Dispute timelock: the deadline read from the contract (unix seconds) plus a
   // 1s clock so the remaining time ticks without re-reading the chain each tick.
   const [disputeDeadline, setDisputeDeadline] = useState<bigint | null>(null);
-  const [panelArbitrators, setPanelArbitrators] = useState<string[]>([]);
-  const [disputeThreshold, setDisputeThreshold] = useState<number>(1);
+  // Null means "not successfully read yet" — never fabricated defaults (#518).
+  const [panelArbitrators, setPanelArbitrators] = useState<string[] | null>(null);
+  const [disputeThreshold, setDisputeThreshold] = useState<number | null>(null);
+  const [panelVersion, setPanelVersion] = useState<number | null>(null);
+  const [panelLoading, setPanelLoading] = useState(false);
+  const [panelError, setPanelError] = useState<string | null>(null);
+  const [approvalsData, setApprovalsData] = useState<DisputeApprovalsApi | null>(null);
+  const [approvalsLoading, setApprovalsLoading] = useState(false);
+  const [approvalsError, setApprovalsError] = useState<string | null>(null);
+  const [approvalsReloadKey, setApprovalsReloadKey] = useState(0);
+  const [economics, setEconomics] = useState<DisputeEconomicsApi | null>(null);
+  const [economicsError, setEconomicsError] = useState<string | null>(null);
+  const [economicsReloadKey, setEconomicsReloadKey] = useState(0);
   const [disputeRecord, setDisputeRecord] = useState<DisputeContractData | null>(null);
   const [splitClientPercent, setSplitClientPercent] = useState<number>(50);
   const [splitSuccessNote, setSplitSuccessNote] = useState<string | null>(null);
+  const [splitError, setSplitError] = useState<string | null>(null);
+  const [resolveError, setResolveError] = useState<string | null>(null);
+  const [resolveNote, setResolveNote] = useState<string | null>(null);
+  const [pendingDispute, setPendingDispute] = useState<PendingDisputeRecord | null>(null);
+  const [isResumingDispute, setIsResumingDispute] = useState(false);
+  const [disputeRecoveryError, setDisputeRecoveryError] = useState<string | null>(null);
+  const [syncOnChainId, setSyncOnChainId] = useState("");
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [isSyncingDispute, setIsSyncingDispute] = useState(false);
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
 
   const [score, setScore] = useState(0);
@@ -148,16 +267,30 @@ export default function JobDetail() {
   const [offChainJobId, setOffChainJobId] = useState<string | null>(null);
   const [deliverables, setDeliverables] = useState<Record<number, DeliverableApi[]>>({});
   const [attachingMilestoneIndex, setAttachingMilestoneIndex] = useState<number | null>(null);
+  const [replacingDeliverable, setReplacingDeliverable] = useState<{
+    id: string;
+    version: number;
+    fileName: string;
+  } | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [deliverableDesc, setDeliverableDesc] = useState("");
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadSuccess, setUploadSuccess] = useState<string | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const activeReaderRef = useRef<FileReader | null>(null);
+  const uploadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const deliverableFileInputRef = useRef<HTMLInputElement | null>(null);
   // Cache for the off-chain job ID resolved from escrow ID to avoid redundant scans
   const [cachedJobId, setCachedJobId] = useState<string | null>(null);
   const [offChainJob, setOffChainJob] = useState<JobApi | null>(null);
   // Reclaim confirmation modal state (issue #259)
   const [confirmReclaimType, setConfirmReclaimType] = useState<"disputed" | "expired" | null>(null);
+  // Per-milestone reclaim (issue #402): the index awaiting confirmation.
+  const [confirmMilestoneReclaim, setConfirmMilestoneReclaim] = useState<number | null>(null);
+  // Unfunded-escrow cancellation (issue #402).
+  const [confirmCancel, setConfirmCancel] = useState(false);
 
   // Partial milestone release state (issue #256)
   const [partialMilestoneIndex, setPartialMilestoneIndex] = useState<number | null>(null);
@@ -166,9 +299,43 @@ export default function JobDetail() {
 
   const escrowId = id ? parseEscrowId(id) : null;
 
+  const cancelActiveUpload = useCallback(() => {
+    if (uploadTimerRef.current !== null) {
+      clearTimeout(uploadTimerRef.current);
+      uploadTimerRef.current = null;
+    }
+    uploadAbortRef.current?.abort();
+    uploadAbortRef.current = null;
+    if (activeReaderRef.current) {
+      try {
+        activeReaderRef.current.abort();
+      } catch {
+        // Ignore a reader that has already completed.
+      }
+      activeReaderRef.current = null;
+    }
+  }, []);
+
+  // Abort and clear any in-flight upload when the wallet changes or the page
+  // unmounts; otherwise a late FileReader/API result could update stale state.
+  useEffect(() => {
+    cancelActiveUpload();
+    setUploading(false);
+    setUploadProgress(null);
+    setUploadError(null);
+    setUploadSuccess(null);
+    setSelectedFile(null);
+    setDeliverableDesc("");
+    setAttachingMilestoneIndex(null);
+    if (deliverableFileInputRef.current) deliverableFileInputRef.current.value = "";
+    return () => {
+      cancelActiveUpload();
+    };
+  }, [publicKey, escrowId, cancelActiveUpload]);
+
   const loadJobDeliverables = useCallback(async (jobIdToLoad: string) => {
     try {
-      const job = await fetchJob(jobIdToLoad);
+      const job = await fetchJob(jobIdToLoad, publicKey ?? undefined);
       if (job) {
         setOffChainJob(job);
       }
@@ -184,16 +351,17 @@ export default function JobDetail() {
     } catch {
       // Job might not have off-chain record
     }
-  }, []);
+  }, [publicKey]);
 
-  const refresh = useCallback(async () => {
-    if (escrowId === null) return;
+  const refresh = useCallback(async (): Promise<boolean> => {
+    if (escrowId === null) return true;
     // Don't let a background poll clobber state with a read that raced a write.
-    if (hasPendingWrite()) return;
+    if (hasPendingWrite()) return true;
     try {
       const data = await getEscrow(escrowId);
       setEscrow(data);
       setReadFailure(null);
+      let ok = true;
       // The deadline is immutable once set, but re-reading it on the poll keeps
       // the action available even if the first read raced the dispute opening.
       if (data.status === "Disputed") {
@@ -203,38 +371,47 @@ export default function JobDetail() {
           // Leave the last known deadline: a failed deadline read must not
           // replace the escrow the visitor is looking at.
         }
+        setPanelLoading(true);
         try {
-          const [panel, thresh] = await Promise.all([
+          const [panel, thresh, version] = await Promise.all([
             getArbitrators(),
             getDisputeThreshold(),
+            getPanelVersion(),
           ]);
-          setPanelArbitrators(panel || []);
-          setDisputeThreshold(thresh || 1);
-        } catch {
-          // fallback
+          setPanelArbitrators(panel);
+          setDisputeThreshold(thresh);
+          setPanelVersion(version);
+          setPanelError(null);
+        } catch (e) {
+          // #518: a failed panel/threshold read is not an empty panel or a
+          // threshold of 1. Clear previous values so no vote actions render.
+          const readErr = asReadError(e);
+          setPanelArbitrators(null);
+          setDisputeThreshold(null);
+          setPanelVersion(null);
+          setPanelError(
+            `${describeReadFailure(readErr.kind, "arbitrator panel")}${
+              readErr.kind === "unknown" ? ` (${readErr.message})` : ""
+            }`,
+          );
+          ok = false;
+        } finally {
+          setPanelLoading(false);
         }
       } else {
         setDisputeDeadline(null);
+        setPanelArbitrators(null);
+        setDisputeThreshold(null);
+        setPanelVersion(null);
+        setPanelError(null);
+        setDisputeRecord(null);
       }
 
-      // Load off-chain job data and deliverables if available (but only on the
-      // first load, not on every 5s poll; the job ID mapping is immutable).
-      if (!cachedJobId) {
-        try {
-          const job = await fetchJobByEscrow(escrowId);
-          if (job?.id) {
-            setCachedJobId(job.id);
-            setOffChainJobId(job.id);
-            setOffChainJob(job);
-            void loadJobDeliverables(job.id);
-          }
-        } catch {
-          // ignore
-        }
-      }
+      return ok;
     } catch (e) {
       // Keep the last good view: one failed poll must not blank the page.
       setReadFailure(asReadError(e));
+      return false;
     }
   }, [
     escrowId,
@@ -242,16 +419,102 @@ export default function JobDetail() {
     getDisputeDeadline,
     getArbitrators,
     getDisputeThreshold,
+    getPanelVersion,
     hasPendingWrite,
-    loadJobDeliverables,
-    cachedJobId,
   ]);
 
+  // Load off-chain job data once per escrow/account so evidence, approvals and
+  // deliverables can scope to it; this is separate from the escrow poll so the
+  // poll callback stays stable. Re-running when the wallet changes re-reads the
+  // owner-scoped proposals/deliverables with the new caller's token (#444).
+  const [offChainLoadedKey, setOffChainLoadedKey] = useState<string | null>(null);
   useEffect(() => {
-    void refresh();
-    const timer = setInterval(() => void refresh(), POLL_MS);
-    return () => clearInterval(timer);
+    if (escrowId === null) return;
+    const lookupKey = `${escrowId}:${publicKey ?? ""}`;
+    if (offChainLoadedKey === lookupKey) return;
+    let cancelled = false;
+    void fetchJobByEscrow(escrowId, publicKey ?? undefined)
+      .then((job) => {
+        if (cancelled || !job?.id) return;
+        setOffChainLoadedKey(lookupKey);
+        setCachedJobId(job.id);
+        setOffChainJobId(job.id);
+        setOffChainJob(job);
+        void loadJobDeliverables(job.id);
+      })
+      .catch(() => {
+        // Job might not have an off-chain record yet.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [escrowId, publicKey, offChainLoadedKey, loadJobDeliverables]);
+
+  // Poll with exponential backoff after failures (#518), resetting to POLL_MS
+  // on success; cleanup cancels the pending timer and any in-flight follow-up.
+  useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let delay = POLL_MS;
+    const tick = async () => {
+      const ok = await refresh();
+      if (cancelled) return;
+      delay = ok ? POLL_MS : Math.min(delay * 2, MAX_POLL_MS);
+      timer = setTimeout(() => void tick(), delay);
+    };
+    void tick();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
   }, [refresh]);
+
+  // Load persisted approval audit records for the dispute (#519).
+  useEffect(() => {
+    if (escrow?.status !== "Disputed") return;
+    const offChainDisputeId = offChainJob?.disputes?.[0]?.id;
+    if (!offChainDisputeId) return;
+    let cancelled = false;
+    setApprovalsLoading(true);
+    setApprovalsError(null);
+    void fetchDisputeApprovals(offChainDisputeId)
+      .then((data) => {
+        if (!cancelled) setApprovalsData(data);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setApprovalsData(null);
+        setApprovalsError(
+          err instanceof Error ? err.message : "Could not load dispute approvals",
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setApprovalsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [escrow?.status, offChainJob?.disputes, approvalsReloadKey]);
+
+  // Read configured anti-griefing bond/limit for the open-dispute form (#520).
+  useEffect(() => {
+    let cancelled = false;
+    setEconomicsError(null);
+    void fetchDisputeEconomics()
+      .then((data) => {
+        if (!cancelled) setEconomics(data);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setEconomics(null);
+        setEconomicsError(
+          err instanceof Error ? err.message : "Could not load dispute terms",
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [economicsReloadKey]);
 
   // Resolve the escrow id to the off-chain job id the messages API scopes to.
   // Nothing is fetched until a wallet is connected: both endpoints require it.
@@ -269,7 +532,7 @@ export default function JobDetail() {
     }
     let cancelled = false;
     setJobLookupDone(false);
-    void findJobIdByEscrow(escrowId)
+    void findJobIdByEscrow(escrowId, publicKey)
       .then((id) => {
         if (cancelled) return;
         setCachedJobId(id);
@@ -295,18 +558,43 @@ export default function JobDetail() {
     return () => clearInterval(timer);
   }, [escrow?.status]);
 
+  // Dispute ids and escrow ids are independent counters (#511). Only query
+  // the dispute contract when the off-chain row carries a valid, confirmed
+  // on-chain dispute id — never fall back to the escrow id. `0` is valid.
+  const disputeSummary = offChainJob?.disputes?.[0] ?? null;
+  const confirmedOnChainDisputeId = parseOnChainDisputeId(disputeSummary?.onChainId);
+
   useEffect(() => {
-    if (escrow?.status !== "Disputed") return;
-    const onChainDisputeId = offChainJob?.disputes?.[0]?.onChainId;
-    const disputeIdToQuery = onChainDisputeId ? BigInt(onChainDisputeId) : (escrowId !== null ? escrowId : null);
-    if (disputeIdToQuery !== null) {
-      void getDisputeRecord(disputeIdToQuery)
-        .then((rec) => {
-          if (rec) setDisputeRecord(rec);
-        })
-        .catch(() => {});
+    if (escrow?.status !== "Disputed") {
+      setDisputeRecord(null);
+      return;
     }
-  }, [offChainJob, escrowId, escrow?.status, getDisputeRecord]);
+    if (confirmedOnChainDisputeId === null) {
+      setDisputeRecord(null);
+      return;
+    }
+    let cancelled = false;
+    void getDisputeRecord(confirmedOnChainDisputeId)
+      .then((rec) => {
+        if (!cancelled && rec) setDisputeRecord(rec);
+      })
+      .catch(() => {
+        if (!cancelled) setDisputeRecord(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [escrow?.status, confirmedOnChainDisputeId, getDisputeRecord]);
+
+  // Wallet-scoped, expirable pending dispute recovery (#509).
+  useEffect(() => {
+    if (escrowId === null) {
+      setPendingDispute(null);
+      return;
+    }
+    const record = readPendingDispute(publicKey);
+    setPendingDispute(record && record.escrowId === escrowId.toString() ? record : null);
+  }, [publicKey, escrowId]);
 
   // The 5s poll resets `lastFailure` on every read, so latch the rejection
   // instead of reading the hook's state directly.
@@ -350,10 +638,15 @@ export default function JobDetail() {
   const symbol = asset?.symbol ?? "tokens";
   const unreleasedAmount =
     escrow?.milestones.reduce((acc, m) => acc + (m.amount - m.released_amount), 0n) ?? 0n;
+  // Terminal escrow refunds (expiry / dispute timeout) settle every milestone
+  // on-chain; the escrow status is the authoritative signal for that, so no
+  // milestone may be presented as payable or reclaimable afterwards.
+  const isRefunded = escrow?.status === "Refunded";
 
   const isClient = publicKey !== null && escrow?.client === publicKey;
   const isFreelancer = publicKey !== null && escrow?.freelancer === publicKey;
   const isParticipant = isClient || isFreelancer;
+  const isCreated = escrow?.status === "Created";
   const isActive = escrow?.status === "Active";
   const isCompleted = escrow?.status === "Completed";
   /** The address the connected participant would rate. */
@@ -365,6 +658,40 @@ export default function JobDetail() {
   // The contract requires `ledger.timestamp() > deadline`, so equality is not enough.
   const deadlinePassed = disputeDeadline !== null && BigInt(now) > disputeDeadline;
 
+  // Dispute action state always keys off the confirmed on-chain dispute id,
+  // never the escrow id (issue #511).
+  const isPanelArbitrator =
+    publicKey !== null && panelArbitrators !== null && panelArbitrators.includes(publicKey);
+  const approvePending =
+    confirmedOnChainDisputeId !== null &&
+    isPending("dispute", confirmedOnChainDisputeId.toString());
+  const resolvePending =
+    confirmedOnChainDisputeId !== null &&
+    isPending("resolve", confirmedOnChainDisputeId.toString());
+  const savedResolution = publicKey ? readDisputeResolution(publicKey) : null;
+  const matchingSavedResolution =
+    savedResolution &&
+    confirmedOnChainDisputeId !== null &&
+    savedResolution.onChainDisputeId === confirmedOnChainDisputeId.toString()
+      ? savedResolution
+      : null;
+  let resolveDisabledReason: string | null = null;
+  if (!isPanelArbitrator) {
+    resolveDisabledReason = "Only an arbitrator panel member can finalize this dispute.";
+  } else if (confirmedOnChainDisputeId === null) {
+    resolveDisabledReason = "The dispute is not linked to a confirmed on-chain dispute ID yet.";
+  } else if (!disputeRecord) {
+    resolveDisabledReason = "Waiting for the on-chain dispute state to load.";
+  } else if (disputeRecord.status === "Resolved") {
+    resolveDisabledReason = "This dispute is already resolved.";
+  } else if (disputeRecord.status !== "UnderReview") {
+    resolveDisabledReason =
+      "At least one panel approval is required before the dispute can be finalized.";
+  } else if (resolvePending) {
+    resolveDisabledReason = "Finalization is already in progress.";
+  }
+  const resolveDisabled = resolveDisabledReason !== null;
+
   /** Store the optional comment off-chain; the rating itself is already on-chain. */
   async function saveComment(text: string, ratee: string) {
     if (escrowId === null || !publicKey) return;
@@ -372,7 +699,7 @@ export default function JobDetail() {
       // Use cached job ID if available; otherwise resolve it
       let jobIdToUse = cachedJobId;
       if (!jobIdToUse) {
-        jobIdToUse = await findJobIdByEscrow(escrowId);
+        jobIdToUse = await findJobIdByEscrow(escrowId, publicKey);
         if (jobIdToUse) setCachedJobId(jobIdToUse);
       }
       if (!jobIdToUse) {
@@ -404,35 +731,183 @@ export default function JobDetail() {
     if (text) void saveComment(text, counterparty);
   }
 
+  function persistPendingDispute(record: PendingDisputeRecord): PendingDisputeRecord {
+    savePendingDispute(record);
+    setPendingDispute(record);
+    return record;
+  }
+
   /**
-   * Freeze the escrow, raise the dispute, then record it off-chain.
+   * Freeze the escrow, raise the dispute, then record it off-chain (#509).
    *
    * The contract calls are `open_dispute` then `raise` (see
-   * `useEscrow.openDispute`). Only once `raise` has confirmed is there an id to
-   * store, and storing it is what makes `resolve` reachable without waiting for
-   * the indexer to catch up.
+   * `useEscrow.openDispute`). Progress is persisted after each confirmed
+   * transaction: a failure at `raise` can resume with `raiseDispute` without
+   * freezing again, and a failure saving/linking the off-chain row resumes
+   * without creating a duplicate dispute.
    */
   async function handleOpenDispute(e: React.FormEvent) {
     e.preventDefault();
-    if (escrowId === null) return;
+    if (escrowId === null || !publicKey) return;
     const text = reason.trim();
     if (text.length < MIN_REASON) return;
+    if (pendingDispute) {
+      setDisputeRecoveryError("Resume the pending dispute setup before opening another dispute.");
+      return;
+    }
     setDisputeNote(null);
-    const res = await openDispute(escrowId, text);
+    setDisputeRecoveryError(null);
+
+    let jobIdToUse = cachedJobId;
+    if (!jobIdToUse) {
+      jobIdToUse = await findJobIdByEscrow(escrowId, publicKey);
+      if (jobIdToUse) setCachedJobId(jobIdToUse);
+    }
+
+    const now = Date.now();
+    let recovery: PendingDisputeRecord = {
+      version: RECOVERY_SCHEMA_VERSION,
+      wallet: publicKey,
+      createdAt: now,
+      expiresAt: now + DEFAULT_RECOVERY_TTL_MS,
+      stage: "opened",
+      escrowId: escrowId.toString(),
+      dbJobId: jobIdToUse,
+      reason: text,
+      onChainDisputeId: null,
+      offChainDisputeId: null,
+    };
+
+    const res = await openDispute(escrowId, text, {
+      onOpened: ({ openTxHash }) => {
+        recovery = persistPendingDispute({ ...recovery, stage: "opened", openTxHash });
+      },
+      onRaised: ({ raiseTxHash, disputeId }) => {
+        recovery = persistPendingDispute({
+          ...recovery,
+          stage: "raised",
+          raiseTxHash,
+          onChainDisputeId: disputeId.toString(),
+        });
+      },
+    });
     if (!res) return; // the hook surfaced a friendly error
+    // Cover hook doubles/tests that resolve without firing progress callbacks.
+    recovery = persistPendingDispute({
+      ...recovery,
+      stage: "raised",
+      raiseTxHash: res.hash,
+      onChainDisputeId: res.disputeId.toString(),
+    });
     setLastHash(res.hash);
-    await saveDispute(escrowId, text, res.disputeId);
-    void refresh();
+    const saved = await saveDispute(escrowId, text, recovery);
+    if (saved) void refresh();
+  }
+
+  /** Resume a pending dispute setup from its last confirmed stage (#509). */
+  async function handleResumeDispute() {
+    if (
+      !pendingDispute ||
+      !publicKey ||
+      pendingDispute.wallet !== publicKey ||
+      escrowId === null
+    ) {
+      return;
+    }
+    setIsResumingDispute(true);
+    setDisputeRecoveryError(null);
+    setDisputeNote(null);
+    let record = pendingDispute;
+    try {
+      if (record.stage === "opened") {
+        const res = await raiseDispute(BigInt(record.escrowId), record.reason);
+        if (!res) {
+          setDisputeRecoveryError("Raising the dispute did not complete. Try again.");
+          return;
+        }
+        record = persistPendingDispute({
+          ...record,
+          stage: "raised",
+          raiseTxHash: res.hash,
+          onChainDisputeId: res.disputeId.toString(),
+        });
+        setLastHash(res.hash);
+      }
+      const saved = await saveDispute(BigInt(record.escrowId), record.reason, record);
+      if (saved) void refresh();
+    } catch (err) {
+      setDisputeRecoveryError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsResumingDispute(false);
+    }
+  }
+
+  async function handleSyncDisputeId(e: React.FormEvent) {
+    e.preventDefault();
+    if (!publicKey) return;
+    const summary = offChainJob?.disputes?.[0];
+    if (!summary) {
+      setSyncError("There is no off-chain dispute record to link.");
+      return;
+    }
+    if (!isParticipant) {
+      setSyncError("Only a job participant can sync the dispute ID.");
+      return;
+    }
+    const parsed = parseOnChainDisputeId(syncOnChainId.trim());
+    if (parsed === null) {
+      setSyncError("Enter a valid non-negative on-chain dispute ID.");
+      return;
+    }
+    setIsSyncingDispute(true);
+    setSyncError(null);
+    try {
+      const token = await authenticate(publicKey, signMessage);
+      const updated = await linkDisputeId(summary.id, parsed, token);
+      setOffChainJob((prev) => {
+        if (!prev) return prev;
+        const current = prev.disputes?.[0];
+        if (!current) return prev;
+        return {
+          ...prev,
+          disputes: [
+            {
+              ...current,
+              onChainId: parsed.toString(),
+              status: updated?.status ?? current.status,
+            },
+          ],
+        };
+      });
+      setSyncOnChainId("");
+      if (pendingDispute?.offChainDisputeId === summary.id) {
+        clearPendingDispute();
+        setPendingDispute(null);
+      }
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : "Could not sync the dispute ID");
+    } finally {
+      setIsSyncingDispute(false);
+    }
   }
 
   async function handleApproveSplit(e: React.FormEvent) {
     e.preventDefault();
     if (!publicKey) return;
-    const onChainDisputeId = offChainJob?.disputes?.[0]?.onChainId
-      ? BigInt(offChainJob.disputes[0].onChainId)
-      : null;
-    const disputeIdToUse = onChainDisputeId ?? escrowId;
-    if (disputeIdToUse === null) return;
+    setSplitSuccessNote(null);
+    setSplitError(null);
+    if (!panelArbitrators || !panelArbitrators.includes(publicKey)) {
+      setSplitError("Only an arbitrator panel member can approve a split.");
+      return;
+    }
+    const disputeIdToUse = confirmedOnChainDisputeId;
+    if (disputeIdToUse === null) {
+      setSplitError(
+        "This dispute is not linked to a confirmed on-chain dispute ID yet, so approval is disabled.",
+      );
+      return;
+    }
+    if (isPending("dispute", disputeIdToUse.toString())) return;
 
     const clientShareStroops = (unreleasedAmount * BigInt(splitClientPercent)) / 100n;
     const freelancerShareStroops = unreleasedAmount - clientShareStroops;
@@ -441,6 +916,7 @@ export default function JobDetail() {
     if (res) {
       setLastHash(res.hash);
       setSplitSuccessNote(`Split approved: ${splitClientPercent}% client / ${100 - splitClientPercent}% freelancer.`);
+      setApprovalsReloadKey((k) => k + 1);
       try {
         const rec = await getDisputeRecord(disputeIdToUse);
         setDisputeRecord(rec);
@@ -450,23 +926,155 @@ export default function JobDetail() {
     }
   }
 
+  /**
+   * Finalize an approved dispute from the UI (#512): rebuild the shares from
+   * the remaining escrow balance, validate with the API, then submit
+   * `dispute.arbitrate` through the connected arbitrator wallet.
+   */
+  async function handleResolveDispute() {
+    if (!publicKey || escrowId === null) return;
+    setResolveError(null);
+    setResolveNote(null);
+
+    if (!panelArbitrators || !panelArbitrators.includes(publicKey)) {
+      setResolveError("Only an arbitrator panel member can finalize this dispute.");
+      return;
+    }
+    const chainId = confirmedOnChainDisputeId;
+    if (chainId === null) {
+      setResolveError(
+        "This dispute has no confirmed on-chain dispute ID yet. Sync the dispute link first.",
+      );
+      return;
+    }
+    if (isPending("resolve", chainId.toString())) return;
+    if (!disputeRecord) {
+      setResolveError("The on-chain dispute state has not loaded yet. Try again shortly.");
+      return;
+    }
+    if (disputeRecord.status === "Resolved") {
+      setResolveError("This dispute is already resolved.");
+      return;
+    }
+    if (disputeRecord.status !== "UnderReview") {
+      setResolveError(
+        "At least one panel approval is required before the dispute can be finalized.",
+      );
+      return;
+    }
+    const offChainDisputeId = offChainJob?.disputes?.[0]?.id;
+    if (!offChainDisputeId) {
+      setResolveError("The dispute has no off-chain record to validate resolution against.");
+      return;
+    }
+
+    const clientShareStroops = (unreleasedAmount * BigInt(splitClientPercent)) / 100n;
+    const freelancerShareStroops = unreleasedAmount - clientShareStroops;
+
+    try {
+      const token = await authenticate(publicKey, signMessage);
+      await requestDisputeResolve(
+        offChainDisputeId,
+        {
+          clientShare: fromBaseUnits(clientShareStroops, decimals),
+          freelancerShare: fromBaseUnits(freelancerShareStroops, decimals),
+        },
+        token,
+      );
+    } catch (err) {
+      setResolveError(
+        err instanceof Error ? err.message : "Could not prepare the dispute resolution",
+      );
+      return;
+    }
+
+    const res = await resolveDispute(chainId, clientShareStroops, freelancerShareStroops);
+    if (!res) {
+      setResolveError("Dispute resolution was not confirmed. Check the error and try again.");
+      return;
+    }
+
+    setLastHash(res.hash);
+    const confirmedAt = Date.now();
+    setResolveNote(`Dispute #${chainId.toString()} finalized on-chain. Transaction confirmed.`);
+    saveDisputeResolution({
+      version: RECOVERY_SCHEMA_VERSION,
+      wallet: publicKey,
+      disputeId: offChainDisputeId,
+      onChainDisputeId: chainId.toString(),
+      txHash: res.hash,
+      status: "confirmed",
+      clientShare: formatAmount(clientShareStroops, decimals),
+      freelancerShare: formatAmount(freelancerShareStroops, decimals),
+      confirmedAt,
+      expiresAt: confirmedAt + DEFAULT_RECOVERY_TTL_MS,
+    });
+
+    try {
+      const rec = await getDisputeRecord(chainId);
+      if (rec) setDisputeRecord(rec);
+    } catch {
+      // Keep the last known record; refresh below will retry.
+    }
+    void refresh();
+    const jobIdForRefresh = cachedJobId ?? offChainJob?.id ?? null;
+    if (jobIdForRefresh) void loadJobDeliverables(jobIdForRefresh);
+  }
+
+  function handleDeliverableFileChange(file: File | null) {
+    setUploadError(null);
+    setUploadSuccess(null);
+    setUploadProgress(null);
+    if (!file) {
+      setSelectedFile(null);
+      return;
+    }
+    if (file.size > MAX_DELIVERABLE_BYTES) {
+      setSelectedFile(null);
+      if (deliverableFileInputRef.current) deliverableFileInputRef.current.value = "";
+      setUploadError(DELIVERABLE_TOO_LARGE_MESSAGE);
+      return;
+    }
+    setSelectedFile(file);
+  }
+
   async function handleUploadDeliverable(e: React.FormEvent, milestoneIndex: number) {
     e.preventDefault();
     if (!selectedFile || !publicKey) return;
+    if (selectedFile.size > MAX_DELIVERABLE_BYTES) {
+      setSelectedFile(null);
+      if (deliverableFileInputRef.current) deliverableFileInputRef.current.value = "";
+      setUploadError(DELIVERABLE_TOO_LARGE_MESSAGE);
+      return;
+    }
+
+    cancelActiveUpload();
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
+    const file = selectedFile;
+    const description = deliverableDesc.trim();
     setUploading(true);
+    setUploadProgress(0);
     setUploadError(null);
     setUploadSuccess(null);
     try {
-      const fileUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result as string);
-        reader.onerror = () => reject(new Error("Failed to read file"));
-        reader.readAsDataURL(selectedFile);
-      });
+      const fileUrl = await readFileAsDataUrlWithProgress(
+        file,
+        (percent) => {
+          if (!controller.signal.aborted) setUploadProgress(percent);
+        },
+        controller.signal,
+        (reader) => {
+          activeReaderRef.current = reader;
+        },
+      );
+      if (controller.signal.aborted) return;
+      setUploadProgress(100);
 
       let targetJobId = offChainJobId || cachedJobId;
       if (!targetJobId && escrowId !== null) {
-        targetJobId = await findJobIdByEscrow(escrowId);
+        targetJobId = await findJobIdByEscrow(escrowId, publicKey);
+        if (controller.signal.aborted) return;
         if (targetJobId) setCachedJobId(targetJobId);
       }
       if (!targetJobId) {
@@ -474,34 +1082,78 @@ export default function JobDetail() {
       }
 
       const token = await authenticate(publicKey, signMessage);
-      const newDeliv = await uploadJobMilestoneDeliverable(
-        targetJobId,
-        milestoneIndex,
-        {
-          fileName: selectedFile.name,
-          fileUrl,
-          fileSize: selectedFile.size,
-          fileType: selectedFile.type,
-          description: deliverableDesc.trim() || undefined,
-        },
-        token,
-      );
+      if (controller.signal.aborted) return;
+      const newDeliv = replacingDeliverable
+        ? await replaceJobMilestoneDeliverable(
+            targetJobId,
+            milestoneIndex,
+            replacingDeliverable.id,
+            {
+              fileName: file.name,
+              fileUrl,
+              fileSize: file.size,
+              fileType: file.type,
+              description: description || undefined,
+              expectedVersion: replacingDeliverable.version,
+            },
+            token,
+            { signal: controller.signal },
+          )
+        : await uploadJobMilestoneDeliverable(
+            targetJobId,
+            milestoneIndex,
+            {
+              fileName: file.name,
+              fileUrl,
+              fileSize: file.size,
+              fileType: file.type,
+              description: description || undefined,
+            },
+            token,
+            { signal: controller.signal },
+          );
+      if (controller.signal.aborted) return;
 
       setDeliverables((prev) => ({
         ...prev,
-        [milestoneIndex]: [newDeliv, ...(prev[milestoneIndex] || [])],
+        [milestoneIndex]: [
+          newDeliv,
+          ...(prev[milestoneIndex] || []).map((item) =>
+            replacingDeliverable && item.id === replacingDeliverable.id
+              ? { ...item, status: "SUPERSEDED" as const }
+              : item,
+          ),
+        ],
       }));
-      setUploadSuccess("Deliverable attached successfully!");
+      // Re-read the off-chain job so the list reflects the server's persisted
+      // deliverables rather than relying on a manual page reload (#451).
+      await loadJobDeliverables(targetJobId);
+      if (controller.signal.aborted) return;
+
+      setUploadSuccess(
+        replacingDeliverable
+          ? `Replaced v${replacingDeliverable.version} with v${newDeliv.version ?? replacingDeliverable.version + 1}!`
+          : "Deliverable attached successfully!",
+      );
+      setReplacingDeliverable(null);
       setSelectedFile(null);
       setDeliverableDesc("");
-      setTimeout(() => {
+      setUploadProgress(null);
+      if (deliverableFileInputRef.current) deliverableFileInputRef.current.value = "";
+      uploadTimerRef.current = setTimeout(() => {
+        uploadTimerRef.current = null;
         setAttachingMilestoneIndex(null);
         setUploadSuccess(null);
       }, 1500);
     } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+        return;
+      }
+      setUploadProgress(null);
       setUploadError(err instanceof Error ? err.message : "Failed to upload deliverable");
     } finally {
-      setUploading(false);
+      if (uploadAbortRef.current === controller) uploadAbortRef.current = null;
+      if (!controller.signal.aborted) setUploading(false);
     }
   }
 
@@ -510,32 +1162,81 @@ export default function JobDetail() {
    *
    * The dispute is already on-chain by this point, so a failure here must not
    * read as one — it is reported as its own note, because the panel reads the
-   * row and the row is the only copy of the reason.
+   * row and the row is the only copy of the reason. Each successful off-chain
+   * step is persisted in the recovery record so a retry never creates a second
+   * dispute row (issue #509).
    */
-  async function saveDispute(escrow: bigint, text: string, disputeId: bigint) {
-    if (!publicKey) return;
+  async function saveDispute(
+    escrow: bigint,
+    text: string,
+    recovery: PendingDisputeRecord,
+  ): Promise<boolean> {
+    if (!publicKey) return false;
+    let record = recovery;
     try {
-      // Use cached job ID if available; otherwise resolve it
-      let jobIdToUse = cachedJobId;
+      let jobIdToUse = record.dbJobId ?? cachedJobId;
       if (!jobIdToUse) {
-        jobIdToUse = await findJobIdByEscrow(escrow);
+        jobIdToUse = await findJobIdByEscrow(escrow, publicKey);
         if (jobIdToUse) setCachedJobId(jobIdToUse);
+      }
+      if (jobIdToUse && jobIdToUse !== record.dbJobId) {
+        record = persistPendingDispute({ ...record, dbJobId: jobIdToUse });
       }
       if (!jobIdToUse) {
         setDisputeNote(
           "The dispute is on-chain. This job has no off-chain record, so the reason was not stored.",
         );
-        return;
+        return false;
       }
       const token = await authenticate(publicKey, signMessage);
-      const { dispute } = await createDispute({ jobId: jobIdToUse, reason: text }, token);
-      await linkDisputeId(dispute.id, disputeId, token);
+      let offChainDisputeId = record.offChainDisputeId;
+      const txHash = record.raiseTxHash || undefined;
+      if (!offChainDisputeId) {
+        const { dispute } = await createDispute(
+          { jobId: jobIdToUse, reason: text, ...(txHash ? { txHash } : {}) },
+          token,
+        );
+        offChainDisputeId = dispute.id;
+        record = persistPendingDispute({
+          ...record,
+          stage: "recorded",
+          dbJobId: jobIdToUse,
+          offChainDisputeId,
+        });
+      }
+      if (!record.onChainDisputeId) {
+        throw new Error("Missing on-chain dispute id");
+      }
+      const onChainId = BigInt(record.onChainDisputeId);
+      await linkDisputeId(offChainDisputeId, onChainId, token, txHash);
+
+      setOffChainJob((prev) => {
+        if (!prev) return prev;
+        const existing = prev.disputes?.[0];
+        return {
+          ...prev,
+          disputes: [
+            {
+              ...(existing ?? { reason: text, status: "RAISED" }),
+              id: offChainDisputeId,
+              onChainId: record.onChainDisputeId,
+              status: existing && existing.status !== "PENDING" ? existing.status : "RAISED",
+            },
+          ],
+        };
+      });
+      clearPendingDispute();
+      setPendingDispute(null);
+      setDisputeRecoveryError(null);
+      void loadJobDeliverables(jobIdToUse);
+      return true;
     } catch (err) {
       setDisputeNote(
         `The dispute is on-chain, but its record was not saved: ${
           err instanceof Error ? err.message : String(err)
         }`,
       );
+      return false;
     }
   }
 
@@ -589,9 +1290,41 @@ export default function JobDetail() {
           <p>
             Status: <StatusBadge status={escrow.status} />
             {offChainJob?.isVerified && (
-              <> <StatusBadge status={offChainJob.verificationSource ?? "Verified Grant"} /></>
+              <>
+                {" "}
+                <StatusBadge status={offChainJob.verificationSource ?? "Verified Grant"} />
+                {(offChainJob.verifiedBy || offChainJob.verifiedAt) && (
+                  <span className="muted" data-testid="verification-provenance">
+                    {" "}
+                    {offChainJob.verifiedBy && (
+                      <>
+                        · Verified by{" "}
+                        <AddressField
+                          address={offChainJob.verifiedBy}
+                          label="Verifier address"
+                          truncate
+                        />
+                      </>
+                    )}
+                    {offChainJob.verifiedAt && (
+                      <>
+                        {" "}on{" "}
+                        <time dateTime={offChainJob.verifiedAt}>
+                          {formatDateTime(offChainJob.verifiedAt)}
+                        </time>
+                      </>
+                    )}
+                  </span>
+                )}
+              </>
             )}
           </p>
+          {isRefunded && (
+            <p className="muted" data-testid="escrow-refunded-note">
+              This escrow was refunded. All unreleased milestone amounts were returned to the
+              client and are no longer payable or reclaimable.
+            </p>
+          )}
           <p>
             Client: <AddressField address={escrow.client} label="Client address" qr />
             {isClient && " (you)"}
@@ -616,6 +1349,11 @@ export default function JobDetail() {
                   ? Math.min(100, Math.round((Number(m.released_amount) / Number(m.amount)) * 100))
                   : 0;
               const isPartialOpen = partialMilestoneIndex === i;
+              // A milestone is settled once released, or once the escrow itself
+              // was terminally refunded (its unreleased remainder went back to
+              // the client, so nothing is outstanding).
+              const isRefundedMilestone = isRefunded && !m.released;
+              const isSettled = m.released || isRefunded;
 
               return (
                 <li key={i} style={{ marginBottom: "1.25rem" }}>
@@ -624,11 +1362,16 @@ export default function JobDetail() {
                     <FiatEstimate amount={fromBaseUnits(m.amount, decimals)} asset={symbol} /> —{" "}
                     {m.released
                       ? "released"
-                      : `${fromBaseUnits(m.released_amount, decimals)} released, ${fromBaseUnits(
-                          remaining,
-                          decimals,
-                        )} remaining`}{" "}
-                    {!m.released && m.deadline > 0n && (
+                      : isRefundedMilestone
+                        ? `${fromBaseUnits(m.released_amount, decimals)} released, ${fromBaseUnits(
+                            remaining,
+                            decimals,
+                          )} refunded`
+                        : `${fromBaseUnits(m.released_amount, decimals)} released, ${fromBaseUnits(
+                            remaining,
+                            decimals,
+                          )} remaining`}{" "}
+                    {!isSettled && m.deadline > 0n && (
                       <span className="muted">
                         · due{" "}
                         <time
@@ -643,7 +1386,7 @@ export default function JobDetail() {
                             )} left)`}
                       </span>
                     )}{" "}
-                    {isClient && isActive && !m.released && (
+                    {isClient && isActive && !isSettled && (
                       <>
                         <button
                           disabled={isPending("release", `${escrowId}:${i}`)}
@@ -674,7 +1417,29 @@ export default function JobDetail() {
                           }}
                         >
                           {isPartialOpen ? "Cancel Partial" : "Release Partial"}
-                        </button>
+                        </button>{" "}
+                        {/* Per-milestone reclaim (issue #402): available once
+                            this milestone's own deadline passes, and only for
+                            the part that has not already been released. */}
+                        {m.deadline > 0n &&
+                          secondsUntil(m.deadline, milestoneNow) === 0 &&
+                          remaining > 0n && (
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              disabled={isPending("reclaim", `${escrowId}:${i}`)}
+                              aria-busy={isPending("reclaim", `${escrowId}:${i}`)}
+                              title={`Refund this milestone's unreleased ${fromBaseUnits(
+                                remaining,
+                                decimals,
+                              )} ${symbol} to your wallet`}
+                              onClick={() => setConfirmMilestoneReclaim(i)}
+                            >
+                              {isPending("reclaim", `${escrowId}:${i}`)
+                                ? "Reclaiming…"
+                                : "Reclaim milestone"}
+                            </button>
+                          )}
                       </>
                     )}
                   </div>
@@ -690,10 +1455,13 @@ export default function JobDetail() {
                     </progress>
                     <div style={{ fontSize: "0.8rem", color: "var(--muted, #64748b)" }}>
                       {pct}% released ({fromBaseUnits(m.released_amount, decimals)} / {fromBaseUnits(m.amount, decimals)} {symbol})
+                      {isRefundedMilestone && (
+                        <> · {fromBaseUnits(remaining, decimals)} {symbol} refunded to client</>
+                      )}
                     </div>
                   </div>
 
-                  {isClient && isActive && !m.released && isPartialOpen && (
+                  {isClient && isActive && !isSettled && isPartialOpen && (
                     <form
                       noValidate
                       onSubmit={(e) => {
@@ -784,7 +1552,31 @@ export default function JobDetail() {
                     </form>
                   )}
 
-                {/* Deliverables for this milestone (issue #65). */}
+                {/* Deliverables for this milestone (issue #65, #521, #523). */}
+                {(() => {
+                  const milestoneDeadlinePassed =
+                    m.deadline > 0n && BigInt(now) >= m.deadline;
+                  const jobExpired = Boolean(
+                    offChainJob?.expiresAt &&
+                      now * 1000 >= new Date(offChainJob.expiresAt).getTime(),
+                  );
+                  const canUploadDeliverable =
+                    isFreelancer &&
+                    isActive &&
+                    !isSettled &&
+                    !milestoneDeadlinePassed &&
+                    !jobExpired;
+                  const uploadBlockedReason = isSettled
+                    ? "Deliverable uploads are closed because this milestone is settled."
+                    : !isActive
+                      ? "Deliverable uploads are only available while the job is active."
+                      : jobExpired
+                        ? "Deliverable uploads are closed because the job has expired."
+                        : milestoneDeadlinePassed
+                          ? "Deliverable uploads are closed because the milestone deadline has passed."
+                          : null;
+
+                  return (
                 <div
                   style={{
                     marginTop: "0.5rem",
@@ -806,31 +1598,86 @@ export default function JobDetail() {
                         fontSize: "0.9rem",
                       }}
                     >
-                      {deliverables[i].map((d) => (
-                        <li key={d.id}>
-                          <a
-                            href={d.fileUrl}
-                            download={d.fileName}
-                            target="_blank"
-                            rel="noopener noreferrer"
+                      {deliverables[i].map((d) => {
+                        const isSuperseded = d.status === "SUPERSEDED";
+                        return (
+                          <li
+                            key={d.id}
+                            style={isSuperseded ? { opacity: 0.7 } : undefined}
                           >
-                            {d.fileName}
-                          </a>
-                          {d.fileSize ? ` (${(d.fileSize / 1024).toFixed(1)} KB)` : ""}
-                          {d.description ? ` — ${d.description}` : ""}
-                        </li>
-                      ))}
+                            <span style={{ fontWeight: 600, marginRight: "0.35rem" }}>
+                              v{d.version ?? 1}
+                            </span>
+                            <span
+                              style={{
+                                fontSize: "0.75rem",
+                                padding: "0.1rem 0.35rem",
+                                borderRadius: "var(--radius)",
+                                border: "1px solid var(--border)",
+                                marginRight: "0.4rem",
+                              }}
+                            >
+                              {isSuperseded ? "Superseded" : "Current"}
+                            </span>
+                            <a
+                              href={d.fileUrl}
+                              download={d.fileName}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              {d.fileName}
+                            </a>
+                            {d.fileSize ? ` (${(d.fileSize / 1024).toFixed(1)} KB)` : ""}
+                            {d.description ? ` — ${d.description}` : ""}
+                            {d.replaces && (
+                              <span className="muted" style={{ marginLeft: "0.35rem" }}>
+                                (replaces v{d.replaces.version})
+                              </span>
+                            )}
+                            {canUploadDeliverable && !isSuperseded && (
+                              <button
+                                type="button"
+                                disabled={uploading}
+                                style={{ marginLeft: "0.5rem", fontSize: "0.8rem" }}
+                                onClick={() => {
+                                  setAttachingMilestoneIndex(i);
+                                  setReplacingDeliverable({
+                                    id: d.id,
+                                    version: d.version ?? 1,
+                                    fileName: d.fileName,
+                                  });
+                                  setUploadError(null);
+                                  setUploadSuccess(null);
+                                  setUploadProgress(null);
+                                }}
+                              >
+                                Replace
+                              </button>
+                            )}
+                          </li>
+                        );
+                      })}
                     </ul>
                   )}
 
-                  {isFreelancer && isActive && !m.released && (
+                  {isFreelancer && !canUploadDeliverable && uploadBlockedReason && (
+                    <p className="muted" style={{ margin: "0.35rem 0 0", fontSize: "0.85rem" }}>
+                      {uploadBlockedReason}
+                    </p>
+                  )}
+
+                  {canUploadDeliverable && (
                     <div style={{ marginTop: "0.5rem" }}>
                       <button
                         type="button"
+                        disabled={uploading}
                         onClick={() => {
-                          setAttachingMilestoneIndex(attachingMilestoneIndex === i ? null : i);
+                          const closing = attachingMilestoneIndex === i;
+                          setAttachingMilestoneIndex(closing ? null : i);
+                          setReplacingDeliverable(null);
                           setUploadError(null);
                           setUploadSuccess(null);
+                          setUploadProgress(null);
                         }}
                       >
                         {attachingMilestoneIndex === i
@@ -841,6 +1688,7 @@ export default function JobDetail() {
                       {attachingMilestoneIndex === i && (
                         <form
                           onSubmit={(e) => void handleUploadDeliverable(e, i)}
+                          aria-busy={uploading}
                           style={{
                             marginTop: "0.5rem",
                             padding: "0.5rem",
@@ -849,13 +1697,23 @@ export default function JobDetail() {
                             background: "var(--surface)",
                           }}
                         >
+                          {replacingDeliverable && (
+                            <p style={{ margin: "0 0 0.5rem", fontSize: "0.85rem" }}>
+                              Replacing <strong>v{replacingDeliverable.version}</strong> (
+                              {replacingDeliverable.fileName})
+                            </p>
+                          )}
                           <label>
                             Select File
                             <br />
                             <input
+                              ref={deliverableFileInputRef}
                               type="file"
                               accept=".pdf,.png,.jpg,.jpeg,.zip"
-                              onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
+                              onChange={(e) =>
+                                handleDeliverableFileChange(e.target.files?.[0] || null)
+                              }
+                              disabled={uploading}
                               required
                             />
                           </label>
@@ -869,8 +1727,27 @@ export default function JobDetail() {
                               onChange={(e) => setDeliverableDesc(e.target.value)}
                               placeholder="Notes about this deliverable…"
                               size={40}
+                              disabled={uploading}
                             />
                           </label>
+                          {uploading && (
+                            <div
+                              role="status"
+                              aria-live="polite"
+                              style={{ marginTop: "0.5rem" }}
+                            >
+                              <progress
+                                max={100}
+                                value={uploadProgress ?? 0}
+                                aria-label="Deliverable upload progress"
+                              />
+                              <span>
+                                {uploadProgress !== null && uploadProgress < 100
+                                  ? ` Reading file… ${uploadProgress}%`
+                                  : " Uploading…"}
+                              </span>
+                            </div>
+                          )}
                           {uploadError && (
                             <p
                               role="alert"
@@ -891,13 +1768,21 @@ export default function JobDetail() {
                             className="btn-primary"
                             style={{ marginTop: "0.5rem" }}
                           >
-                            {uploading ? "Uploading…" : "Upload Deliverable"}
+                            {uploading
+                              ? "Uploading…"
+                              : uploadError && selectedFile
+                                ? "Retry Upload"
+                                : replacingDeliverable
+                                  ? "Upload Replacement"
+                                  : "Upload Deliverable"}
                           </button>
                         </form>
                       )}
                     </div>
                   )}
                 </div>
+                  );
+                })()}
               </li>
             );
           })}
@@ -921,14 +1806,41 @@ export default function JobDetail() {
                   />
                 </label>
               </p>
+              {economics ? (
+                <p className="muted" data-testid="dispute-economics">
+                  Anti-griefing terms:{" "}
+                  {BigInt(economics.bondAmount) > 0n
+                    ? `a refundable bond of ${economics.bondAmount} base units is escrowed with the dispute and returned on resolution or timeout.`
+                    : "no dispute bond is currently required."}{" "}
+                  {economics.maxActiveDisputesPerAddress > 0
+                    ? `At most ${economics.maxActiveDisputesPerAddress} active disputes are allowed per address.`
+                    : "The active-dispute limit is currently disabled."}
+                </p>
+              ) : economicsError ? (
+                <p role="alert" className="alert alert-error">
+                  Could not load dispute bond/limit terms: {economicsError}{" "}
+                  <button
+                    type="button"
+                    onClick={() => setEconomicsReloadKey((k) => k + 1)}
+                  >
+                    Retry terms
+                  </button>
+                </p>
+              ) : (
+                <p className="muted" role="status">
+                  Loading dispute bond/limit terms…
+                </p>
+              )}
               <button
                 type="submit"
-                disabled={reason.trim().length < MIN_REASON || isPending("dispute", `${escrowId}`)}
+                disabled={reason.trim().length < MIN_REASON || isPending("dispute", `${escrowId}`) || pendingDispute !== null}
                 aria-busy={isPending("dispute", `${escrowId}`)}
                 title={
                   reason.trim().length < MIN_REASON
                     ? `A reason of at least ${MIN_REASON} characters is required`
-                    : "Freeze the escrow and raise a dispute"
+                    : pendingDispute
+                      ? "Resume the pending dispute setup first"
+                      : "Freeze the escrow and raise a dispute"
                 }
               >
                 {isPending("dispute", `${escrowId}`) ? "Opening…" : "Open dispute"}
@@ -939,6 +1851,70 @@ export default function JobDetail() {
             <p role="status" aria-live="polite" className="muted">
               {disputeNote}
             </p>
+          )}
+
+          {pendingDispute && publicKey === pendingDispute.wallet && (
+            <div className="alert alert-error" role="status" aria-live="polite">
+              <strong>Dispute setup incomplete.</strong>{" "}
+              {pendingDispute.stage === "opened" && (
+                <>
+                  The escrow is frozen on-chain
+                  {pendingDispute.openTxHash && (
+                    <>
+                      {" "}
+                      (tx{" "}
+                      {pendingDispute.openTxHash === lastHash ? (
+                        <code>{pendingDispute.openTxHash}</code>
+                      ) : (
+                        <TransactionLink hash={pendingDispute.openTxHash} />
+                      )}
+                      )
+                    </>
+                  )}
+                  , but the dispute has not been raised yet.
+                </>
+              )}
+              {pendingDispute.stage === "raised" && (
+                <>
+                  The dispute is raised on-chain
+                  {pendingDispute.onChainDisputeId && (
+                    <> (id {pendingDispute.onChainDisputeId})</>
+                  )}
+                  {pendingDispute.raiseTxHash && (
+                    <>
+                      {" "}
+                      (tx{" "}
+                      {pendingDispute.raiseTxHash === lastHash ? (
+                        <code>{pendingDispute.raiseTxHash}</code>
+                      ) : (
+                        <TransactionLink hash={pendingDispute.raiseTxHash} />
+                      )}
+                      )
+                    </>
+                  )}
+                  , but its off-chain record or on-chain link did not complete.
+                </>
+              )}
+              {pendingDispute.stage === "recorded" && (
+                <>
+                  The off-chain dispute record exists
+                  {pendingDispute.offChainDisputeId && (
+                    <> (id {pendingDispute.offChainDisputeId})</>
+                  )}
+                  , but linking on-chain dispute id {pendingDispute.onChainDisputeId ?? "unknown"} did not complete.
+                </>
+              )}{" "}
+              {disputeRecoveryError && <span role="alert">{disputeRecoveryError}</span>}{" "}
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => void handleResumeDispute()}
+                disabled={isResumingDispute || isPending("dispute", `${escrowId}`)}
+                aria-busy={isResumingDispute}
+              >
+                {isResumingDispute ? "Resuming…" : "Resume dispute setup"}
+              </button>
+            </div>
           )}
           {isDisputed && (
             <section>
@@ -974,77 +1950,270 @@ export default function JobDetail() {
                 </button>
               )}
 
-              {/* Multi-arbitrator voting progress and approval status (issue #257) */}
+              {/* Multi-arbitrator voting progress and approval status (#257, #518, #519) */}
               <div className="dispute-panel" data-testid="dispute-panel">
                 <h4>Multi-Arbitrator Panel & Voting Progress</h4>
-                <div className="dispute-voting-progress">
-                  <p>
-                    <strong>Approval Progress:</strong>{" "}
-                    <span className="badge badge-active">
-                      {disputeRecord?.status === "Resolved" || (disputeRecord?.status === "UnderReview" && disputeThreshold === 1)
-                        ? `${disputeThreshold} of ${disputeThreshold} approvals`
-                        : `${disputeRecord?.status === "UnderReview" ? 1 : 0} of ${disputeThreshold} approvals required`}
-                    </span>{" "}
-                    ({disputeThreshold} of {panelArbitrators.length > 0 ? panelArbitrators.length : 1} panel members required)
-                  </p>
-                  <progress
-                    value={
-                      disputeRecord?.status === "Resolved" || (disputeRecord?.status === "UnderReview" && disputeThreshold === 1)
-                        ? disputeThreshold
-                        : disputeRecord?.status === "UnderReview"
-                        ? 1
-                        : 0
-                    }
-                    max={disputeThreshold}
-                    style={{ width: "100%", height: "8px" }}
-                  />
-                </div>
 
-                {disputeRecord?.status === "Resolved" && (
-                  <p className="alert alert-success" role="status">
-                    Resolution threshold reached ({disputeThreshold} of {disputeThreshold} approvals). Dispute resolution confirmed.
-                  </p>
-                )}
-
-                {panelArbitrators.length > 0 && (
-                  <div className="arbitrator-list">
-                    <h5>Panel Arbitrators ({panelArbitrators.length})</h5>
-                    <ul>
-                      {panelArbitrators.map((arb) => {
-                        const isMe = arb === publicKey;
-                        return (
-                          <li key={arb}>
-                            <code>{shortAddress(arb)}</code>
-                            {isMe && <span className="badge badge-active">You (Arbitrator)</span>}
-                          </li>
-                        );
-                      })}
-                    </ul>
+                {/* Dispute ids are independent from escrow ids (#511). Until the
+                    off-chain row has a confirmed on-chain dispute id, voting and
+                    resolution stay disabled and the link can be synced safely. */}
+                {confirmedOnChainDisputeId === null && (
+                  <div className="alert alert-error" role="status">
+                    <strong>Dispute linking pending.</strong> No confirmed on-chain
+                    dispute ID is linked to this job yet. Voting and finalization are
+                    disabled until the link is confirmed.
+                    {!publicKey && (
+                      <p className="muted">
+                        Connect a wallet to check whether you can sync the dispute link.
+                      </p>
+                    )}
+                    {publicKey && !isParticipant && (
+                      <p className="muted">
+                        Only a job participant can sync the dispute link.
+                      </p>
+                    )}
+                    {isParticipant && disputeSummary && !pendingDispute && (
+                      <form onSubmit={handleSyncDisputeId} className="dispute-sync-form">
+                        <label htmlFor="sync-onchain-dispute-id">
+                          On-chain dispute ID{" "}
+                          <input
+                            id="sync-onchain-dispute-id"
+                            className="form-control"
+                            value={syncOnChainId}
+                            onChange={(e) => setSyncOnChainId(e.target.value)}
+                            inputMode="numeric"
+                            placeholder="e.g. 0"
+                          />
+                        </label>{" "}
+                        <button
+                          type="submit"
+                          disabled={isSyncingDispute || syncOnChainId.trim().length === 0}
+                          aria-busy={isSyncingDispute}
+                        >
+                          {isSyncingDispute ? "Syncing…" : "Sync dispute ID"}
+                        </button>
+                        {syncError && (
+                          <p role="alert" className="alert alert-error">
+                            {syncError}
+                          </p>
+                        )}
+                      </form>
+                    )}
+                    {isParticipant && disputeSummary && pendingDispute && (
+                      <p className="muted">
+                        Use “Resume dispute setup” above to finish linking the recorded
+                        dispute.
+                      </p>
+                    )}
+                    {isParticipant && !disputeSummary && (
+                      <p className="muted">
+                        No off-chain dispute record was found for this job yet.
+                      </p>
+                    )}
                   </div>
                 )}
 
-                <div className="dispute-split-status">
-                  <h5>Active Proposed Split</h5>
-                  <p>
-                    Client Share:{" "}
-                    <strong>
-                      {formatAmount((unreleasedAmount * BigInt(splitClientPercent)) / 100n, decimals)} {symbol} ({splitClientPercent}%)
-                    </strong>
-                    {" · "}
-                    Freelancer Share:{" "}
-                    <strong>
-                      {formatAmount(unreleasedAmount - (unreleasedAmount * BigInt(splitClientPercent)) / 100n, decimals)} {symbol} ({100 - splitClientPercent}%)
-                    </strong>
-                  </p>
-                </div>
+                {panelError ? (
+                  <div role="alert" className="alert alert-error">
+                    Could not read arbitration panel configuration: {panelError}{" "}
+                    <button
+                      type="button"
+                      onClick={() => void refresh()}
+                      disabled={panelLoading}
+                    >
+                      {panelLoading ? "Retrying…" : "Retry panel read"}
+                    </button>
+                  </div>
+                ) : panelArbitrators !== null && disputeThreshold !== null ? (
+                  <>
+                    {panelArbitrators.length === 0 ? (
+                      <p className="muted" role="status">
+                        No arbitrators are configured on-chain; voting and approval
+                        actions are unavailable.
+                      </p>
+                    ) : (
+                      <>
+                        {approvalsLoading ? (
+                          <p role="status" className="muted">
+                            Loading approval records…
+                          </p>
+                        ) : approvalsError ? (
+                          <p role="alert" className="alert alert-error">
+                            {approvalsError}{" "}
+                            <button
+                              type="button"
+                              onClick={() => setApprovalsReloadKey((k) => k + 1)}
+                            >
+                              Retry approvals
+                            </button>
+                          </p>
+                        ) : (
+                          (() => {
+                            const activeApprovals = (approvalsData?.approvals ?? []).filter(
+                              (a) =>
+                                panelVersion !== null &&
+                                a.panelVersion === panelVersion &&
+                                panelArbitrators.includes(a.arbitrator),
+                            );
+                            const count = new Set(
+                              activeApprovals.map((a) => a.arbitrator),
+                            ).size;
+                            return (
+                              <>
+                                <div className="dispute-voting-progress">
+                                  <p>
+                                    <strong>Approval Progress:</strong>{" "}
+                                    <span className="badge badge-active">
+                                      {count} of {disputeThreshold} approvals
+                                      {count >= disputeThreshold
+                                        ? ""
+                                        : " required"}
+                                    </span>{" "}
+                                    ({disputeThreshold} of {panelArbitrators.length}{" "}
+                                    panel members required
+                                    {panelVersion !== null
+                                      ? ` · active panel v${panelVersion}`
+                                      : ""}
+                                    )
+                                  </p>
+                                  <progress
+                                    value={Math.min(count, disputeThreshold)}
+                                    max={disputeThreshold}
+                                    style={{ width: "100%", height: "8px" }}
+                                  />
+                                </div>
+
+                                {disputeRecord?.status === "Resolved" && (
+                                  <p className="alert alert-success" role="status">
+                                    Dispute resolution confirmed on-chain with{" "}
+                                    {count} recorded approval
+                                    {count === 1 ? "" : "s"} for the active panel.
+                                  </p>
+                                )}
+
+                                {disputeSummary?.resolution && (
+                                  <div
+                                    className="resolution-decision-card"
+                                    style={{
+                                      marginTop: "0.5rem",
+                                      padding: "0.75rem",
+                                      border: "1px solid var(--border)",
+                                      borderRadius: "var(--radius)",
+                                    }}
+                                  >
+                                    <h5>Immutable Resolution Decision</h5>
+                                    <p>
+                                      Client share:{" "}
+                                      <strong>
+                                        {disputeSummary.resolution.clientShare} {symbol}
+                                      </strong>{" "}
+                                      ({disputeSummary.resolution.clientShareBase} base units) ·
+                                      Freelancer share:{" "}
+                                      <strong>
+                                        {disputeSummary.resolution.freelancerShare} {symbol}
+                                      </strong>{" "}
+                                      ({disputeSummary.resolution.freelancerShareBase} base units)
+                                    </p>
+                                    {disputeSummary.resolution.rationale && (
+                                      <p>
+                                        <strong>Rationale:</strong>{" "}
+                                        {disputeSummary.resolution.rationale}
+                                      </p>
+                                    )}
+                                    <p className="muted" style={{ fontSize: "0.85rem" }}>
+                                      Resolved {formatDateTime(disputeSummary.resolution.resolvedAt)}
+                                      {disputeSummary.resolution.txHash
+                                        ? ` · tx ${disputeSummary.resolution.txHash.slice(0, 12)}…`
+                                        : ""}
+                                      {disputeSummary.resolution.evidenceSnapshot
+                                        ? ` · ${disputeSummary.resolution.evidenceSnapshot.length} evidence item(s) snapshotted`
+                                        : ""}
+                                    </p>
+                                  </div>
+                                )}
+
+                                {approvalsData && approvalsData.approvals.length > 0 && (
+                                  <div className="approval-audit">
+                                    <h5>Recorded Approvals</h5>
+                                    <ul>
+                                      {approvalsData.approvals.map((approval) => {
+                                        const valid =
+                                          panelVersion !== null &&
+                                          approval.panelVersion === panelVersion;
+                                        return (
+                                          <li key={approval.id}>
+                                            <code title={approval.arbitrator}>
+                                              {shortAddress(approval.arbitrator)}
+                                            </code>{" "}
+                                            · client {approval.clientShare} / freelancer{" "}
+                                            {approval.freelancerShare} · panel v
+                                            {approval.panelVersion}{" "}
+                                            <span
+                                              className={
+                                                valid
+                                                  ? "badge badge-active"
+                                                  : "badge"
+                                              }
+                                            >
+                                              {valid
+                                                ? "Active panel"
+                                                : "Stale (older panel)"}
+                                            </span>
+                                            {approval.txHash && (
+                                              <>
+                                                {" "}
+                                                ·{" "}
+                                                <code title={approval.txHash}>
+                                                  tx {approval.txHash.slice(0, 10)}…
+                                                </code>
+                                              </>
+                                            )}
+                                          </li>
+                                        );
+                                      })}
+                                    </ul>
+                                  </div>
+                                )}
+                              </>
+                            );
+                          })()
+                        )}
+                      </>
+                    )}
+
+                    {panelArbitrators.length > 0 && (
+                      <div className="arbitrator-list">
+                        <h5>Panel Arbitrators ({panelArbitrators.length})</h5>
+                        <ul>
+                          {panelArbitrators.map((arb) => {
+                            const isMe = arb === publicKey;
+                            return (
+                              <li key={arb}>
+                                <code>{shortAddress(arb)}</code>
+                                {isMe && (
+                                  <span className="badge badge-active">
+                                    You (Arbitrator)
+                                  </span>
+                                )}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
+                    )}
 
                 {splitSuccessNote && (
                   <p className="alert alert-success" role="status">
                     {splitSuccessNote}
                   </p>
                 )}
+                {splitError && (
+                  <p role="alert" className="alert alert-error">
+                    {splitError}
+                  </p>
+                )}
 
-                {publicKey && panelArbitrators.includes(publicKey) && disputeRecord?.status !== "Resolved" && (
+                {publicKey && isPanelArbitrator && disputeRecord?.status !== "Resolved" && (
                   <form onSubmit={handleApproveSplit} className="dispute-vote-form">
                     <h5>Cast Arbitrator Vote</h5>
                     <label>
@@ -1054,21 +2223,98 @@ export default function JobDetail() {
                         min="0"
                         max="100"
                         value={splitClientPercent}
-                        onChange={(e) => setSplitClientPercent(Math.max(0, Math.min(100, Number(e.target.value))))}
+                        onChange={(e) =>
+                          setSplitClientPercent(
+                            Math.max(0, Math.min(100, Math.round(Number(e.target.value) || 0))),
+                          )
+                        }
                       />
                     </label>
                     <p className="muted">Freelancer receives remainder: {100 - splitClientPercent}%</p>
+                    {confirmedOnChainDisputeId === null && (
+                      <p className="muted">
+                        Approving is disabled until the on-chain dispute ID is synced.
+                      </p>
+                    )}
                     <button
                       type="submit"
-                      disabled={isPending("dispute", `${offChainJob?.disputes?.[0]?.onChainId ?? escrowId}`)}
-                      aria-busy={isPending("dispute", `${offChainJob?.disputes?.[0]?.onChainId ?? escrowId}`)}
+                      disabled={confirmedOnChainDisputeId === null || approvePending}
+                      aria-busy={approvePending}
+                      title={
+                        confirmedOnChainDisputeId === null
+                          ? "Sync the on-chain dispute ID before approving"
+                          : "Cast your approval vote for this split"
+                      }
                     >
-                      {isPending("dispute", `${offChainJob?.disputes?.[0]?.onChainId ?? escrowId}`)
-                        ? "Approving Split…"
-                        : "Approve Split"}
+                      {approvePending ? "Approving Split…" : "Approve Split"}
                     </button>
                   </form>
                 )}
+
+                {/* Finalize an approved dispute on-chain (#512). */}
+                <div className="dispute-resolution" data-testid="dispute-resolution">
+                  <h5>Finalize Dispute</h5>
+                  <p className="muted">
+                    Only a member of the arbitrator panel can submit the approved split
+                    on-chain to complete the dispute and release the remaining funds.
+                  </p>
+                  {!publicKey && (
+                    <p className="muted">
+                      Connect the wallet of a panel arbitrator to finalize this dispute.
+                    </p>
+                  )}
+                  {publicKey && !isPanelArbitrator && (
+                    <p className="muted" data-testid="resolve-disabled-reason">
+                      Only an arbitrator panel member can finalize this dispute.
+                    </p>
+                  )}
+                  {isPanelArbitrator && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        onClick={() => void handleResolveDispute()}
+                        disabled={resolveDisabled}
+                        aria-busy={resolvePending}
+                        title={
+                          resolveDisabledReason ??
+                          "Submit the approved split on-chain to complete the dispute"
+                        }
+                      >
+                        {resolvePending ? "Finalizing…" : "Finalize Resolution"}
+                      </button>
+                      {resolveDisabledReason && disputeRecord?.status !== "Resolved" && (
+                        <p className="muted" data-testid="resolve-disabled-reason">
+                          {resolveDisabledReason}
+                        </p>
+                      )}
+                      {disputeRecord?.status === "UnderReview" && disputeThreshold > 1 && (
+                        <p className="muted">
+                          The dispute contract requires {disputeThreshold} matching panel
+                          approvals; a premature finalization is rejected on-chain.
+                        </p>
+                      )}
+                      {resolveError && (
+                        <p role="alert" className="alert alert-error">
+                          {resolveError}
+                        </p>
+                      )}
+                      {resolveNote && (
+                        <p role="status" className="alert alert-success">
+                          {resolveNote}
+                        </p>
+                      )}
+                      {matchingSavedResolution && !resolveNote && (
+                        <p className="muted">
+                          Last confirmed resolution transaction:{" "}
+                          <TransactionLink hash={matchingSavedResolution.txHash} />
+                        </p>
+                      )}
+                    </>
+                  )}
+                </div>
+                      </>
+                    ) : null}
               </div>
 
               {/* Notes and attachments the parties submitted (#78). The
@@ -1080,6 +2326,24 @@ export default function JobDetail() {
                   status={offChainJob.disputes[0].status}
                 />
               )}
+            </section>
+          )}
+
+          {isCreated && isClient && (
+            <section>
+              <p className="muted">
+                This escrow has not been funded. Cancelling closes it on-chain as{" "}
+                Cancelled; no funds move because none were ever deposited, and it can no
+                longer be funded afterwards.
+              </p>
+              <button
+                disabled={isPending("cancel", `${escrowId}`)}
+                aria-busy={isPending("cancel", `${escrowId}`)}
+                title="Close this unfunded escrow on-chain"
+                onClick={() => setConfirmCancel(true)}
+              >
+                {isPending("cancel", `${escrowId}`) ? "Cancelling…" : "Cancel escrow"}
+              </button>
             </section>
           )}
 
@@ -1213,8 +2477,8 @@ export default function JobDetail() {
               }
               description={
                 confirmReclaimType === "disputed"
-                  ? "The dispute timelock has elapsed without arbitrator resolution. Confirming will close the escrow, permanently refund all unreleased funds back to your wallet, and mark the job as refunded."
-                  : "This escrow has passed its on-chain safety expiration date. Confirming will close the job permanently and return all unreleased escrowed funds to your wallet."
+                  ? "The dispute timelock has elapsed without arbitrator resolution. Confirming will close the escrow, permanently refund all unreleased funds back to your wallet, and mark every unreleased milestone as refunded."
+                  : "This escrow has passed its on-chain safety expiration date. Confirming will close the job permanently, return all unreleased escrowed funds to your wallet, and mark every unreleased milestone as refunded."
               }
               amount={formatAmount(unreleasedAmount, decimals)}
               assetSymbol={symbol}
@@ -1237,6 +2501,55 @@ export default function JobDetail() {
                     void refresh();
                   });
                 }
+              }}
+            />
+          )}
+
+          {confirmMilestoneReclaim !== null && escrow && (
+            <ConfirmModal
+              isOpen={true}
+              title="Confirm Milestone Reclaim"
+              description={`Milestone ${confirmMilestoneReclaim + 1}'s deadline has passed. Confirming refunds its unreleased balance to your wallet and marks that milestone as refunded; anything already released stays with the freelancer.`}
+              amount={formatAmount(
+                escrow.milestones[confirmMilestoneReclaim].amount -
+                  escrow.milestones[confirmMilestoneReclaim].released_amount,
+                decimals,
+              )}
+              assetSymbol={symbol}
+              confirmLabel="Confirm Milestone Reclaim"
+              cancelLabel="Cancel"
+              isDangerous={true}
+              isPending={isPending("reclaim", `${escrowId}:${confirmMilestoneReclaim}`)}
+              onCancel={() => setConfirmMilestoneReclaim(null)}
+              onConfirm={() => {
+                const index = confirmMilestoneReclaim;
+                setConfirmMilestoneReclaim(null);
+                void reclaimMilestone(escrowId, index).then((res) => {
+                  if (res) setLastHash(res.hash);
+                  void refresh();
+                });
+              }}
+            />
+          )}
+
+          {confirmCancel && (
+            <ConfirmModal
+              isOpen={true}
+              title="Confirm Escrow Cancellation"
+              description="This escrow has not been funded. Confirming closes it on-chain as Cancelled; no funds move, and the escrow can no longer be funded."
+              amount={formatAmount(escrow.total_amount, decimals)}
+              assetSymbol={symbol}
+              confirmLabel="Confirm Cancellation"
+              cancelLabel="Keep escrow"
+              isDangerous={true}
+              isPending={isPending("cancel", `${escrowId}`)}
+              onCancel={() => setConfirmCancel(false)}
+              onConfirm={() => {
+                setConfirmCancel(false);
+                void cancelEscrow(escrowId).then((res) => {
+                  if (res) setLastHash(res.hash);
+                  void refresh();
+                });
               }}
             />
           )}

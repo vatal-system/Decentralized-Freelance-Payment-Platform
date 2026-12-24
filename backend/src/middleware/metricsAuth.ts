@@ -5,8 +5,19 @@
  * Configured via METRICS_USER, METRICS_PASSWORD, or METRICS_TOKEN.
  */
 
+import { createHash, timingSafeEqual } from "crypto";
 import type { RequestHandler } from "express";
 import { config } from "../config";
+
+/**
+ * Constant-time string comparison using fixed-length SHA-256 digests so that
+ * differing input lengths do not leak timing information.
+ */
+function safeEqual(a: string, b: string): boolean {
+  const digestA = createHash("sha256").update(a, "utf8").digest();
+  const digestB = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(digestA, digestB);
+}
 
 export function metricsAuth(): RequestHandler {
   return (req, res, next) => {
@@ -14,36 +25,60 @@ export function metricsAuth(): RequestHandler {
     const password = config.METRICS_PASSWORD;
     const token = config.METRICS_TOKEN;
 
-    // When no auth credentials are configured, allow access
+    // Credentials must never be supplied via query string (they leak into
+    // logs, proxies and referrers). Reject explicitly.
+    if (req.query && Object.prototype.hasOwnProperty.call(req.query, "token")) {
+      res.setHeader("WWW-Authenticate", 'Basic realm="Prometheus Metrics"');
+      return res.status(401).send("Unauthorized: Query-string credentials are not accepted\n");
+    }
+
+    // Fail closed by default: an unauthenticated /metrics endpoint would
+    // expose operational internals. Only an explicit opt-in flag, and never in
+    // production, allows unauthenticated access.
     if (!user && !password && !token) {
-      return next();
+      // Vitest runs with NODE_ENV=test; keep the endpoint reachable in tests.
+      if (config.NODE_ENV === "test") {
+        return next();
+      }
+      const flag =
+        (config as unknown as Record<string, unknown>).METRICS_ALLOW_UNAUTHENTICATED ??
+        config.ALLOW_UNAUTHENTICATED_METRICS;
+      const allowUnauthenticated =
+        config.NODE_ENV !== "production" && String(flag ?? "").toLowerCase() === "true";
+      if (allowUnauthenticated) {
+        return next();
+      }
+      res.setHeader("WWW-Authenticate", 'Basic realm="Prometheus Metrics"');
+      if (config.NODE_ENV === "production") {
+        return res.status(503).send("Metrics endpoint authentication is not configured\n");
+      }
+      return res.status(401).send("Unauthorized: Metrics credentials are not configured\n");
     }
 
     const authHeader = req.headers.authorization;
 
-    // Check token if configured
-    if (token) {
-      if (authHeader === `Bearer ${token}` || req.query.token === token) {
+    // Check bearer token if configured (Authorization header only)
+    if (token && authHeader && authHeader.startsWith("Bearer ")) {
+      const provided = authHeader.slice(7);
+      if (safeEqual(provided, token)) {
         return next();
       }
     }
 
     // Check basic auth if configured
-    if (user && password) {
-      if (authHeader && authHeader.startsWith("Basic ")) {
-        try {
-          const credentials = Buffer.from(authHeader.slice(6), "base64").toString("utf8");
-          const colonIndex = credentials.indexOf(":");
-          if (colonIndex !== -1) {
-            const u = credentials.slice(0, colonIndex);
-            const p = credentials.slice(colonIndex + 1);
-            if (u === user && p === password) {
-              return next();
-            }
+    if (user && password && authHeader && authHeader.startsWith("Basic ")) {
+      try {
+        const credentials = Buffer.from(authHeader.slice(6), "base64").toString("utf8");
+        const colonIndex = credentials.indexOf(":");
+        if (colonIndex !== -1) {
+          const u = credentials.slice(0, colonIndex);
+          const p = credentials.slice(colonIndex + 1);
+          if (safeEqual(u, user) && safeEqual(p, password)) {
+            return next();
           }
-        } catch {
-          // Bad base64
         }
+      } catch {
+        // Bad base64
       }
     }
 

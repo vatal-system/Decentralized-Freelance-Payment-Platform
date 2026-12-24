@@ -52,6 +52,9 @@ import {
   EMAIL_VERIFICATION_TOKEN_TTL_MS,
 } from "../lib/emailVerification";
 
+// Same cap as the job search `q` (lib/schemas.ts).
+const MAX_SEARCH_LENGTH = 200;
+
 export const usersRouter = Router();
 
 const secret = new TextEncoder().encode(config.JWT_SECRET);
@@ -98,23 +101,36 @@ usersRouter.post("/auth", idempotency(), validate(authSchema), async (req, res, 
       throw new AppError(401, "Signature verification failed");
     }
 
-    // Upsert user
+    // Upsert user. If the account was previously erased, clear `erasedAt` on
+    // fresh wallet-signed login while keeping email/emailVerifiedAt/PII null.
     const user = await prisma.user.upsert({
       where: { stellarAddress: address },
       create: { stellarAddress: address },
-      update: {},
+      update: { erasedAt: null },
     });
     // A first login adds a row the public directory lists.
     invalidateFreelancerDirectory();
 
-    // Create a new session for token revocation tracking (issue #172)
+    // Create a new session for token revocation tracking (issue #172, #486).
+    // The token version is monotonically increasing per user: it is derived from
+    // the highest version ever issued for the user (including revoked rows), so
+    // a token issued after logout can never collide with a revoked token's
+    // version and the session row is uniquely bound to the issued JWT.
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
-    const session = await prisma.userSession.create({
-      data: {
-        userId: user.id,
-        tokenVersion: 0,
-        expiresAt,
-      },
+    const session = await prisma.$transaction(async (tx) => {
+      const latest = await tx.userSession.findFirst({
+        where: { userId: user.id },
+        orderBy: { tokenVersion: "desc" },
+        select: { tokenVersion: true },
+      });
+      const nextVersion = (latest?.tokenVersion ?? -1) + 1;
+      return tx.userSession.create({
+        data: {
+          userId: user.id,
+          tokenVersion: nextVersion,
+          expiresAt,
+        },
+      });
     });
 
     const token = await new SignJWT({ sub: address, v: session.tokenVersion })
@@ -177,6 +193,9 @@ const getFreelancersHandler = async (
 ): Promise<void> => {
   try {
     const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+    if (search.length > MAX_SEARCH_LENGTH) {
+      throw new AppError(400, `search must be at most ${MAX_SEARCH_LENGTH} characters`);
+    }
     const sortBy = (
       typeof req.query.sortBy === "string" ? req.query.sortBy : "reputation"
     ).toLowerCase();
@@ -237,9 +256,22 @@ const getFreelancersHandler = async (
         WITH rating_metrics AS (
           SELECT
             r."rateeId",
-            AVG(r."score")::float AS "averageScore",
-            COUNT(*)::int AS "totalRatings"
+            COALESCE(
+              SUM(r."score"::numeric * TRUNC(j."totalAmount" * 10000000))
+                FILTER (WHERE TRUNC(j."totalAmount" * 10000000) > 0)
+              / NULLIF(
+                SUM(TRUNC(j."totalAmount" * 10000000))
+                  FILTER (WHERE TRUNC(j."totalAmount" * 10000000) > 0),
+                0
+              ),
+              0
+            )::float AS "averageScore",
+            COUNT(*) FILTER (WHERE TRUNC(j."totalAmount" * 10000000) > 0)::int AS "totalRatings"
           FROM "Rating" r
+          INNER JOIN "Job" j ON j."id" = r."jobId"
+          WHERE r."status" = 'CONFIRMED'
+            AND j."status"::text = 'COMPLETED'
+            AND j."escrowId" IS NOT NULL
           GROUP BY r."rateeId"
         ),
         job_metrics AS (
@@ -350,10 +382,11 @@ usersRouter.get("/:address/transactions", async (req, res, next) => {
 
     sendCachedJson(req, res, {
       data: events.map((event) => {
-        const symbol = assetByEscrow.get(event.escrowId.toString()) ?? null;
+        const escrowIdStr = event.escrowId !== null ? event.escrowId.toString() : null;
+        const symbol = escrowIdStr !== null ? (assetByEscrow.get(escrowIdStr) ?? null) : null;
         return {
           id: event.id,
-          escrowId: event.escrowId.toString(),
+          escrowId: escrowIdStr,
           action: event.action,
           amount: event.amount === null ? null : formatBaseUnitsForAsset(event.amount.toString(), symbol),
           asset: symbol,
@@ -376,14 +409,14 @@ usersRouter.get("/:address/transactions", async (req, res, next) => {
 
 // GET /api/users/:address/reminders
 //
-// The in-app half of issue #74: the milestones on the address's open jobs whose
-// deadline has passed or is inside the horizon (`?withinHours=`, default from
-// `REMINDER_HORIZON_HOURS`). Derived on read rather than stored, so a reminder
-// cannot go stale and a released milestone stops reminding immediately.
+// The milestones on the address's open jobs whose deadline has passed or is
+// inside the horizon (`?withinHours=`, default from `REMINDER_HORIZON_HOURS`).
+// Derived on read rather than stored, so a reminder cannot go stale and a
+// released milestone stops reminding immediately.
 //
-// Email delivery is not implemented — `User` has no email address — so this is
-// the only channel; `/api/users/:address/reminders` is where a mailer would
-// read from (see lib/reminders.ts).
+// This is the live view only. The scheduled sweep in lib/reminderJob.ts is what
+// records a notification, and emails opted-in users with a verified address,
+// for the same milestones (issue #458).
 usersRouter.get("/:address/reminders", async (req, res, next) => {
   try {
     const address = req.params.address;
@@ -468,23 +501,25 @@ usersRouter.get("/me/export", requireAuth, async (_req, res, next) => {
     });
     if (!user) throw new AppError(404, "User not found");
 
-    const jobIds = [
-      ...user.jobsAsClient.map((j) => j.id),
-      ...user.jobsAsFreelancer.map((j) => j.id),
-    ];
-
-    const relatedMessages = await prisma.message.findMany({
-      where: {
-        OR: [
-          { senderId: user.id },
-          ...(jobIds.length > 0 ? [{ jobId: { in: jobIds } }] : []),
-        ],
-      },
+    // Export only messages authored by the requesting user (issue #537).
+    // Never include counterparty messages or other participants' PII.
+    const authoredMessages = await prisma.message.findMany({
+      where: { senderId: user.id },
       orderBy: { createdAt: "asc" },
-      include: {
-        sender: { select: { stellarAddress: true, displayName: true } },
+      select: {
+        id: true,
+        jobId: true,
+        senderId: true,
+        body: true,
+        createdAt: true,
+        readAt: true,
       },
     });
+
+    const sanitizeJobForClient = ({ freelancerId: _freelancerId, ...rest }: typeof user.jobsAsClient[number]) => rest;
+    const sanitizeJobForFreelancer = ({ clientId: _clientId, ...rest }: typeof user.jobsAsFreelancer[number]) => rest;
+    const sanitizeRatingGiven = ({ rateeId: _rateeId, ...rest }: typeof user.ratingsGiven[number]) => rest;
+    const sanitizeRatingReceived = ({ raterId: _raterId, ...rest }: typeof user.ratingsReceived[number]) => rest;
 
     // Audit logging for data privacy request
     console.info(
@@ -504,18 +539,27 @@ usersRouter.get("/me/export", requireAuth, async (_req, res, next) => {
         notifyOnRefund: user.notifyOnRefund,
         notifyOnProposal: user.notifyOnProposal,
         notifyOnAssignment: user.notifyOnAssignment,
+        notifyOnCancellation: user.notifyOnCancellation,
+        notifyOnReminder: user.notifyOnReminder,
         createdAt: user.createdAt,
       },
       jobs: {
-        asClient: user.jobsAsClient,
-        asFreelancer: user.jobsAsFreelancer,
+        asClient: user.jobsAsClient.map(sanitizeJobForClient),
+        asFreelancer: user.jobsAsFreelancer.map(sanitizeJobForFreelancer),
       },
       proposals: user.proposals,
-      messages: relatedMessages,
+      messages: authoredMessages.map((msg) => ({
+        id: msg.id,
+        jobId: msg.jobId,
+        senderId: msg.senderId,
+        body: msg.body,
+        createdAt: msg.createdAt,
+        readAt: msg.readAt,
+      })),
       deliverables: user.uploadedDeliverables,
       ratings: {
-        given: user.ratingsGiven,
-        received: user.ratingsReceived,
+        given: user.ratingsGiven.map(sanitizeRatingGiven),
+        received: user.ratingsReceived.map(sanitizeRatingReceived),
       },
       savedJobs: user.savedJobs,
       notifications: user.notifications,
@@ -525,61 +569,123 @@ usersRouter.get("/me/export", requireAuth, async (_req, res, next) => {
   }
 });
 
-// DELETE /api/users/me — GDPR / CCPA account erasure (Issue #310)
+// DELETE /api/users/me — GDPR / CCPA account erasure (Issue #310, #538)
 usersRouter.delete("/me", requireAuth, async (_req, res, next) => {
   try {
     const user = await prisma.user.findUnique({
       where: { stellarAddress: res.locals.stellarAddress },
-      select: { id: true, stellarAddress: true },
+      select: { id: true, stellarAddress: true, erasedAt: true },
     });
     if (!user) throw new AppError(404, "User not found");
 
-    // 1. Redact personal identifiable information on User record
-    await prisma.user.update({
-      where: { id: user.id },
-      data: {
-        displayName: null,
-        email: null,
-        bio: null,
-        notifyOnDispute: false,
-        notifyOnRelease: false,
-        notifyOnRefund: false,
-        notifyOnProposal: false,
-        notifyOnAssignment: false,
-      },
+    const now = new Date();
+    const retentionExceptions = [
+      "Retained on-chain/escrow-linked job, milestone, and dispute records for financial and legal audit compliance.",
+      "Retained numeric rating scores without comments for on-chain reputation consistency.",
+      "Retained dispute evidence on non-PENDING disputes for arbitration integrity.",
+    ];
+
+    await prisma.$transaction(async (tx) => {
+      // 1. Redact personal identifiable information & verification state on User record
+      await tx.user.update({
+        where: { id: user.id },
+        data: {
+          displayName: null,
+          email: null,
+          emailVerifiedAt: null,
+          bio: null,
+          erasedAt: user.erasedAt ?? now,
+          notifyOnDispute: false,
+          notifyOnRelease: false,
+          notifyOnRefund: false,
+          notifyOnProposal: false,
+          notifyOnAssignment: false,
+          notifyOnCancellation: false,
+          notifyOnReminder: false,
+        },
+      });
+
+      // 2. Delete credentials, verification tokens, webhooks, bookmarks, and notifications
+      await tx.emailVerificationToken.deleteMany({ where: { userId: user.id } });
+      await tx.authNonce.deleteMany({ where: { address: user.stellarAddress } });
+      await tx.webhookSubscription.deleteMany({ where: { userId: user.id } });
+      await tx.savedJob.deleteMany({ where: { userId: user.id } });
+      await tx.notification.deleteMany({ where: { userId: user.id } });
+
+      // 3. Revoke every previously issued JWT permanently (#486, #538).
+      await tx.userSession.updateMany({
+        where: { userId: user.id },
+        data: { tokenVersion: { increment: 1 }, expiresAt: new Date(0) },
+      });
+
+      // 4. Clean up unassociated off-chain draft jobs (never funded and no assigned freelancer)
+      const draftJobs = await tx.job.findMany({
+        where: {
+          clientId: user.id,
+          escrowId: null,
+          freelancerId: null,
+          status: "CREATED",
+        },
+        select: { id: true },
+      });
+      if (draftJobs.length > 0) {
+        const draftIds = draftJobs.map((j) => j.id);
+        await tx.deliverable.deleteMany({ where: { milestone: { jobId: { in: draftIds } } } });
+        await tx.milestoneChangeRequest.deleteMany({
+          where: { milestone: { jobId: { in: draftIds } } },
+        });
+        await tx.milestone.deleteMany({ where: { jobId: { in: draftIds } } });
+        await tx.proposal.deleteMany({ where: { jobId: { in: draftIds } } });
+        await tx.message.deleteMany({ where: { jobId: { in: draftIds } } });
+        await tx.job.deleteMany({ where: { id: { in: draftIds } } });
+      }
+
+      // 5. Erase or anonymize remaining user-authored content on retained jobs
+      await tx.proposal.deleteMany({
+        where: { freelancerId: user.id, status: { not: "ACCEPTED" } },
+      });
+      await tx.proposal.updateMany({
+        where: { freelancerId: user.id, status: "ACCEPTED" },
+        data: { coverLetter: null },
+      });
+      await tx.message.updateMany({
+        where: { senderId: user.id },
+        data: { body: "[erased by user]" },
+      });
+      await tx.deliverable.updateMany({
+        where: { uploadedById: user.id },
+        data: { description: null },
+      });
+      await tx.rating.updateMany({
+        where: { raterId: user.id },
+        data: { comment: null },
+      });
+      await tx.disputeEvidence.deleteMany({
+        where: {
+          authorId: user.id,
+          dispute: { status: "PENDING" },
+        },
+      });
+
+      // 6. Persist non-PII erasure audit record
+      await tx.accountErasureAudit.create({
+        data: {
+          userId: user.id,
+          erasedAt: now,
+          summary: {
+            draftJobsDeleted: draftJobs.length,
+            retentionExceptions,
+          },
+        },
+      });
     });
-
-    // 2. Delete personal unassociated off-chain drafts and user alerts
-    await prisma.savedJob.deleteMany({ where: { userId: user.id } });
-    await prisma.notification.deleteMany({ where: { userId: user.id } });
-    await prisma.userSession.deleteMany({ where: { userId: user.id } });
-
-    // Clean up unassociated off-chain draft jobs (never funded and no assigned freelancer)
-    const draftJobs = await prisma.job.findMany({
-      where: {
-        clientId: user.id,
-        escrowId: null,
-        freelancerId: null,
-        status: "CREATED",
-      },
-      select: { id: true },
-    });
-    if (draftJobs.length > 0) {
-      const draftIds = draftJobs.map((j) => j.id);
-      await prisma.milestone.deleteMany({ where: { jobId: { in: draftIds } } });
-      await prisma.proposal.deleteMany({ where: { jobId: { in: draftIds } } });
-      await prisma.job.deleteMany({ where: { id: { in: draftIds } } });
-    }
-
-    // Audit logging for account erasure
-    console.info(
-      `[audit] GDPR account erasure executed for user ${user.stellarAddress} (${user.id}) at ${new Date().toISOString()}`,
-    );
 
     res.json({
       message: "Account data erased and personal details redacted successfully",
       stellarAddress: user.stellarAddress,
       redacted: true,
+      erasedAt: now.toISOString(),
+      retentionExceptions,
     });
   } catch (err) {
     next(err);
@@ -617,6 +723,8 @@ export const updateSchema = z.object({
   notifyOnRefund: z.boolean().optional(),
   notifyOnProposal: z.boolean().optional(),
   notifyOnAssignment: z.boolean().optional(),
+  notifyOnCancellation: z.boolean().optional(),
+  notifyOnReminder: z.boolean().optional(),
 });
 
 usersRouter.put("/me", requireAuth, validate(updateSchema), async (req, res, next) => {
@@ -675,6 +783,8 @@ usersRouter.put("/me", requireAuth, validate(updateSchema), async (req, res, nex
           notifyOnRefund: false,
           notifyOnProposal: false,
           notifyOnAssignment: false,
+          notifyOnCancellation: false,
+          notifyOnReminder: false,
           emailVerifiedAt: null, // Reset verification when email changes
         });
       }
@@ -725,7 +835,9 @@ usersRouter.post("/logout", requireAuth, async (req, res, next) => {
     });
     if (!user) throw new AppError(404, "User not found");
 
-    // Increment token version for all sessions, invalidating previous tokens
+    // Increment token version for all sessions, invalidating previous tokens.
+    // Rows are retained so the monotonic version sequence is preserved and a
+    // revoked token can never be revived by a later login (issue #486).
     await prisma.userSession.updateMany({
       where: { userId: user.id },
       data: { tokenVersion: { increment: 1 } },

@@ -38,8 +38,8 @@ vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
 
   return {
     ...actual,
-    SorobanRpc: {
-      ...actual.SorobanRpc,
+    rpc: {
+      ...actual.rpc,
       Server: FakeServer,
       assembleTransaction: () => ({ build: () => ({ toXDR: () => "assembled-xdr" }) }),
     },

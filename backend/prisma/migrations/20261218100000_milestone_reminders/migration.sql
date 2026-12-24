@@ -1,0 +1,5 @@
+-- AlterEnum
+ALTER TYPE "NotificationType" ADD VALUE IF NOT EXISTS 'MILESTONE_REMINDER';
+
+-- AlterTable
+ALTER TABLE "User" ADD COLUMN "notifyOnReminder" BOOLEAN NOT NULL DEFAULT false;

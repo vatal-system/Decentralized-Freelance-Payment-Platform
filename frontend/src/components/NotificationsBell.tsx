@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { useWallet } from "../hooks/wallet-context";
 import {
@@ -9,23 +9,20 @@ import {
   type NotificationApi,
 } from "../lib/api";
 
-const TOKEN_KEY_PREFIX = "auth_token_";
+const visuallyHidden: React.CSSProperties = {
+  position: "absolute",
+  width: "1px",
+  height: "1px",
+  padding: 0,
+  margin: "-1px",
+  overflow: "hidden",
+  clip: "rect(0, 0, 0, 0)",
+  whiteSpace: "nowrap",
+  border: 0,
+};
 
-function getCachedToken(address: string): string | null {
-  try {
-    return sessionStorage.getItem(`${TOKEN_KEY_PREFIX}${address}`);
-  } catch {
-    return null;
-  }
-}
-
-function setCachedToken(address: string, token: string): void {
-  try {
-    sessionStorage.setItem(`${TOKEN_KEY_PREFIX}${address}`, token);
-  } catch {
-    // Ignore storage quota or access errors
-  }
-}
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), a[href], input:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export default function NotificationsBell() {
   const { publicKey, signMessage } = useWallet();
@@ -34,62 +31,143 @@ export default function NotificationsBell() {
   const [isOpen, setIsOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const dropdownRef = useRef<HTMLDivElement>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const loadSeqRef = useRef(0);
+  const panelId = useId();
+  const headingId = useId();
+
+  const closeAndReturnFocus = useCallback(() => {
+    setIsOpen(false);
+    // Restore keyboard focus to the trigger that opened the panel.
+    triggerRef.current?.focus();
+  }, []);
 
   const getValidToken = useCallback(async (): Promise<string | null> => {
     if (!publicKey) return null;
-    let token = getCachedToken(publicKey);
-    if (!token) {
-      try {
-        token = await authenticate(publicKey, signMessage);
-        setCachedToken(publicKey, token);
-      } catch (err) {
-        console.warn("Notification auth failed:", err);
-        return null;
-      }
-    }
-    return token;
+    // authenticate() is the shared token layer (memory + sessionStorage), so a
+    // logout/account switch invalidates what the poller may present (#445).
+    // Failures surface to the caller as a visible retryable error instead of
+    // being swallowed here.
+    return authenticate(publicKey, signMessage);
   }, [publicKey, signMessage]);
 
   const loadNotifications = useCallback(async () => {
     if (!publicKey) return;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
+    setNextCursor(null);
+    setLoadMoreError(null);
+    setLoadingMore(false);
     try {
       const token = await getValidToken();
+      if (seq !== loadSeqRef.current) return;
       if (!token) {
         setLoading(false);
         return;
       }
-      const data = await fetchNotifications(token);
+      const data = await fetchNotifications(token, { address: publicKey });
+      if (seq !== loadSeqRef.current) return;
       setNotifications(data.notifications);
       setUnreadCount(data.unreadCount);
+      setNextCursor(data.nextCursor ?? null);
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   }, [publicKey, getValidToken]);
 
+  const loadMore = useCallback(async () => {
+    if (!publicKey || !nextCursor || loadingMore) return;
+    const seq = loadSeqRef.current;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+    try {
+      const token = await getValidToken();
+      if (seq !== loadSeqRef.current) return;
+      if (!token) {
+        setLoadingMore(false);
+        return;
+      }
+      const data = await fetchNotifications(token, {
+        cursor: nextCursor,
+        address: publicKey,
+      });
+      if (seq !== loadSeqRef.current) return;
+      setNotifications((prev) => {
+        const seen = new Set(prev.map((n) => n.id));
+        const appended = data.notifications.filter((n) => !seen.has(n.id));
+        return [...prev, ...appended];
+      });
+      setUnreadCount(data.unreadCount);
+      setNextCursor(data.nextCursor ?? null);
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      setLoadMoreError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (seq === loadSeqRef.current) setLoadingMore(false);
+    }
+  }, [publicKey, getValidToken, nextCursor, loadingMore]);
+
   useEffect(() => {
+    // Account switch/disconnect must not leave the previous account's data,
+    // pagination cursor or error visible while the new token is being
+    // established, and any in-flight response from the previous account must
+    // be ignored.
+    loadSeqRef.current += 1;
+    setNotifications([]);
+    setUnreadCount(0);
+    setError(null);
+    setActionError(null);
+    setLoading(false);
+    setNextCursor(null);
+    setLoadingMore(false);
+    setLoadMoreError(null);
     if (publicKey) {
       void loadNotifications();
       // Poll every 15 seconds while connected
       const interval = setInterval(() => {
         void loadNotifications();
       }, 15000);
-      return () => clearInterval(interval);
+      return () => {
+        clearInterval(interval);
+        loadSeqRef.current += 1;
+      };
     } else {
-      setNotifications([]);
-      setUnreadCount(0);
       setIsOpen(false);
     }
   }, [publicKey, loadNotifications]);
 
-  // Close dropdown on outside click
+  // Move focus into the panel when it opens, and handle Escape + Tab order.
+  useEffect(() => {
+    if (!isOpen) return;
+
+    panelRef.current?.focus();
+
+    function handleDocumentKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeAndReturnFocus();
+      }
+    }
+
+    document.addEventListener("keydown", handleDocumentKeyDown);
+    return () => document.removeEventListener("keydown", handleDocumentKeyDown);
+  }, [isOpen, closeAndReturnFocus]);
+
+  // Close dropdown on outside click (and release the document listener).
   useEffect(() => {
     function handleClickOutside(e: MouseEvent) {
-      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setIsOpen(false);
       }
     }
@@ -99,42 +177,107 @@ export default function NotificationsBell() {
     }
   }, [isOpen]);
 
+  function handlePanelKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (e.key !== "Tab") return;
+    const panel = panelRef.current;
+    if (!panel) return;
+    const focusables = Array.from(
+      panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+    ).filter((el) => el.tabIndex !== -1);
+    if (focusables.length === 0) {
+      e.preventDefault();
+      panel.focus();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (e.shiftKey) {
+      if (active === first || active === panel) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (active === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
   const handleMarkAsRead = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    const token = await getValidToken();
-    if (!token) return;
+    setActionError(null);
+    if (!publicKey) {
+      setActionError("Reconnect your wallet to update notifications.");
+      return;
+    }
     try {
-      await markNotificationRead(token, id);
+      const token = await getValidToken();
+      if (!token) {
+        setActionError("Reconnect your wallet to update notifications.");
+        return;
+      }
+      await markNotificationRead(token, id, publicKey);
       setNotifications((prev) =>
         prev.map((n) => (n.id === id ? { ...n, read: true } : n)),
       );
       setUnreadCount((prev) => Math.max(0, prev - 1));
     } catch (err) {
-      console.warn("Failed to mark notification read:", err);
+      const message = err instanceof Error ? err.message : String(err);
+      setActionError(`Could not mark the notification as read: ${message}`);
     }
   };
 
   const handleMarkAllRead = async () => {
-    const token = await getValidToken();
-    if (!token) return;
+    setActionError(null);
+    if (!publicKey) {
+      setActionError("Reconnect your wallet to update notifications.");
+      return;
+    }
     try {
-      await markAllNotificationsRead(token);
+      const token = await getValidToken();
+      if (!token) {
+        setActionError("Reconnect your wallet to update notifications.");
+        return;
+      }
+      await markAllNotificationsRead(token, publicKey);
       setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
       setUnreadCount(0);
     } catch (err) {
-      console.warn("Failed to mark all notifications read:", err);
+      const message = err instanceof Error ? err.message : String(err);
+      setActionError(`Could not mark all notifications as read: ${message}`);
     }
   };
 
   if (!publicKey) return null;
 
+  const liveMessage = actionError
+    ? actionError
+    : error
+      ? `Error loading notifications: ${error}`
+      : loading
+        ? "Loading notifications"
+        : loadingMore
+          ? "Loading more notifications"
+          : loadMoreError
+            ? `Error loading more notifications: ${loadMoreError}`
+            : unreadCount > 0
+              ? `${unreadCount} unread notification${unreadCount === 1 ? "" : "s"}`
+              : "No unread notifications";
+
   return (
-    <div className="notifications-bell-container" ref={dropdownRef} style={{ position: "relative" }}>
+    <div
+      className="notifications-bell-container"
+      ref={containerRef}
+      style={{ position: "relative" }}
+    >
       <button
         type="button"
+        ref={triggerRef}
         className="notifications-bell-btn"
         aria-label={`Notifications${unreadCount > 0 ? ` (${unreadCount} unread)` : ""}`}
+        aria-haspopup="dialog"
         aria-expanded={isOpen}
+        aria-controls={panelId}
         onClick={() => setIsOpen((prev) => !prev)}
         style={{
           background: "none",
@@ -150,6 +293,7 @@ export default function NotificationsBell() {
         {unreadCount > 0 && (
           <span
             className="notifications-badge"
+            aria-hidden="true"
             style={{
               position: "absolute",
               top: "-6px",
@@ -167,9 +311,20 @@ export default function NotificationsBell() {
         )}
       </button>
 
+      <div role="status" aria-live="polite" aria-atomic="true" style={visuallyHidden}>
+        {liveMessage}
+      </div>
+
       {isOpen && (
         <div
+          id={panelId}
+          role="dialog"
+          aria-modal="false"
+          aria-labelledby={headingId}
+          tabIndex={-1}
+          ref={panelRef}
           className="notifications-dropdown"
+          onKeyDown={handlePanelKeyDown}
           style={{
             position: "absolute",
             right: 0,
@@ -196,7 +351,9 @@ export default function NotificationsBell() {
               marginBottom: "8px",
             }}
           >
-            <strong style={{ fontSize: "14px" }}>Notifications</strong>
+            <strong id={headingId} style={{ fontSize: "14px" }}>
+              Notifications
+            </strong>
             {unreadCount > 0 && (
               <button
                 type="button"
@@ -222,16 +379,55 @@ export default function NotificationsBell() {
           )}
 
           {error && (
-            <p style={{ margin: "8px 0", color: "#e53e3e", fontSize: "12px" }}>{error}</p>
+            <div
+              role="alert"
+              style={{
+                margin: "8px 0",
+                color: "#c53030",
+                fontSize: "12px",
+                display: "flex",
+                gap: "8px",
+                alignItems: "center",
+                flexWrap: "wrap",
+              }}
+            >
+              <span>{error}</span>
+              <button
+                type="button"
+                onClick={() => void loadNotifications()}
+                disabled={loading}
+                aria-busy={loading}
+                style={{
+                  background: "none",
+                  border: "1px solid #c53030",
+                  borderRadius: "4px",
+                  color: "#c53030",
+                  fontSize: "11px",
+                  cursor: "pointer",
+                  padding: "2px 6px",
+                }}
+              >
+                Retry
+              </button>
+            </div>
           )}
 
-          {!loading && notifications.length === 0 && (
+          {actionError && (
+            <p role="alert" style={{ margin: "8px 0", color: "#c53030", fontSize: "12px" }}>
+              {actionError}
+            </p>
+          )}
+
+          {!loading && !error && notifications.length === 0 && (
             <p style={{ margin: "16px 0", textAlign: "center", color: "#718096", fontSize: "13px" }}>
               No notifications yet.
             </p>
           )}
 
-          <ul style={{ listStyle: "none", margin: 0, padding: 0 }}>
+          <ul
+            aria-label="Notifications list"
+            style={{ listStyle: "none", margin: 0, padding: 0 }}
+          >
             {notifications.map((n) => (
               <li
                 key={n.id}
@@ -247,11 +443,13 @@ export default function NotificationsBell() {
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
                   <span style={{ fontWeight: n.read ? "normal" : "bold", color: "#2d3748" }}>
                     {n.title}
+                    {!n.read && <span style={visuallyHidden}> (unread)</span>}
                   </span>
                   {!n.read && (
                     <button
                       type="button"
                       aria-label="Mark as read"
+                      title={`Mark "${n.title}" as read`}
                       onClick={(e) => void handleMarkAsRead(n.id, e)}
                       style={{
                         background: "none",
@@ -285,6 +483,63 @@ export default function NotificationsBell() {
               </li>
             ))}
           </ul>
+
+          {loadMoreError && (
+            <div
+              role="alert"
+              style={{
+                margin: "8px 0",
+                color: "#c53030",
+                fontSize: "12px",
+                display: "flex",
+                gap: "8px",
+                alignItems: "center",
+                flexWrap: "wrap",
+              }}
+            >
+              <span>Could not load more notifications: {loadMoreError}</span>
+              <button
+                type="button"
+                onClick={() => void loadMore()}
+                disabled={loadingMore}
+                aria-busy={loadingMore}
+                style={{
+                  background: "none",
+                  border: "1px solid #c53030",
+                  borderRadius: "4px",
+                  color: "#c53030",
+                  fontSize: "11px",
+                  cursor: "pointer",
+                  padding: "2px 6px",
+                }}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {nextCursor && (
+            <div style={{ marginTop: "8px", textAlign: "center" }}>
+              <button
+                type="button"
+                onClick={() => void loadMore()}
+                disabled={loadingMore}
+                aria-busy={loadingMore}
+                aria-label="Load more notifications"
+                style={{
+                  background: "none",
+                  border: "1px solid #3182ce",
+                  borderRadius: "4px",
+                  color: "#3182ce",
+                  fontSize: "12px",
+                  cursor: "pointer",
+                  padding: "4px 10px",
+                }}
+              >
+                {loadingMore ? "Loading more…" : "Load more"}
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

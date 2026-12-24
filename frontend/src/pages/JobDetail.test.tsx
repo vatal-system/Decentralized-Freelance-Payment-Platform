@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { DisputeContractData } from "../hooks/useEscrow";
 
 // Hoisted so the vi.mock factories below can reference them.
@@ -9,12 +9,17 @@ const h = vi.hoisted(() => ({
     releaseMilestone: vi.fn(),
     releasePartial: vi.fn(),
     openDispute: vi.fn(),
+    raiseDispute: vi.fn(),
+    resolveDispute: vi.fn(),
     reclaimDisputed: vi.fn(),
     reclaimExpired: vi.fn(),
+    reclaimMilestone: vi.fn(),
+    cancelEscrow: vi.fn(),
     submitRating: vi.fn(),
     getDisputeDeadline: vi.fn(),
     getArbitrators: vi.fn(async () => ["GARB1", "GARB2", "GARB3"]),
     getDisputeThreshold: vi.fn(async () => 2),
+    getPanelVersion: vi.fn(async () => 1),
     getDisputeRecord: vi.fn(async (): Promise<DisputeContractData | null> => null),
     approveDisputeSplit: vi.fn(),
     isPending: vi.fn(() => false),
@@ -44,13 +49,35 @@ const h = vi.hoisted(() => ({
   recordRating: vi.fn(async () => ({ rating: {}, xdr: "x" })),
   createDispute: vi.fn(),
   linkDisputeId: vi.fn(),
+  requestDisputeResolve: vi.fn(async () => ({ xdr: "resolve-xdr" })),
+  reconcileDispute: vi.fn(),
   // Mounted for a participant once the escrow id resolves to a job id (#64).
   fetchMessages: vi.fn(async () => [] as unknown[]),
   sendMessage: vi.fn(),
   markMessagesRead: vi.fn(async () => 0),
-  // Dispute evidence (#78).
-  fetchDisputeEvidence: vi.fn(async () => [] as unknown[]),
+  // Dispute evidence (#78, #517).
+  fetchDisputeEvidence: vi.fn(async () => ({
+    evidence: [] as unknown[],
+    pageInfo: { limit: 20, hasMore: false, nextCursor: null },
+    limits: { maxItems: 30, maxBytesPerItem: 2 * 1024 * 1024, maxTotalBytes: 20 * 1024 * 1024 },
+    usage: { items: 0, totalBytes: 0 },
+  })),
+  fetchDisputeEvidenceContent: vi.fn(),
   addDisputeEvidence: vi.fn(),
+  // Dispute approvals and anti-griefing economics (#519, #520).
+  fetchDisputeApprovals: vi.fn(async () => ({
+    disputeId: "dispute-1",
+    onChainId: "1",
+    panelVersion: 1,
+    threshold: 2,
+    panel: ["GARB1", "GARB2"],
+    approvals: [] as unknown[],
+  })),
+  fetchDisputeEconomics: vi.fn(async () => ({
+    bondAmount: "0",
+    maxActiveDisputesPerAddress: 5,
+    asset: "base units of the job escrow token",
+  })),
 }));
 
 vi.mock("react-router-dom", () => ({
@@ -80,11 +107,16 @@ vi.mock("../lib/api", () => ({
   submitRating: h.recordRating,
   createDispute: h.createDispute,
   linkDisputeId: h.linkDisputeId,
+  requestDisputeResolve: h.requestDisputeResolve,
+  reconcileDispute: h.reconcileDispute,
   fetchMessages: h.fetchMessages,
   sendMessage: h.sendMessage,
   markMessagesRead: h.markMessagesRead,
   fetchDisputeEvidence: h.fetchDisputeEvidence,
+  fetchDisputeEvidenceContent: h.fetchDisputeEvidenceContent,
   addDisputeEvidence: h.addDisputeEvidence,
+  fetchDisputeApprovals: h.fetchDisputeApprovals,
+  fetchDisputeEconomics: h.fetchDisputeEconomics,
 }));
 
 import { ContractReadError } from "../lib/errors";
@@ -135,6 +167,7 @@ const ACTIVE = {
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 
 beforeEach(() => {
+  localStorage.clear();
   h.wallet.publicKey = CLIENT;
   h.escrow.getEscrow.mockReset();
   h.escrow.getEscrow.mockResolvedValue(COMPLETED);
@@ -144,12 +177,18 @@ beforeEach(() => {
   h.escrow.reclaimDisputed.mockResolvedValue({ hash: "RECLAIMHASH", result: undefined });
   h.escrow.reclaimExpired.mockReset();
   h.escrow.reclaimExpired.mockResolvedValue({ hash: "RECLAIMEXPIREDHASH", result: undefined });
+  h.escrow.reclaimMilestone.mockReset();
+  h.escrow.reclaimMilestone.mockResolvedValue({ hash: "RECLAIMMILESTONEHASH", result: undefined });
+  h.escrow.cancelEscrow.mockReset();
+  h.escrow.cancelEscrow.mockResolvedValue({ hash: "CANCELEXHASH", result: undefined });
   h.escrow.getDisputeDeadline.mockReset();
   h.escrow.getDisputeDeadline.mockResolvedValue(BigInt(nowSeconds() + 3 * 86_400));
   h.escrow.getArbitrators.mockReset();
   h.escrow.getArbitrators.mockResolvedValue(["GARB1", "GARB2", "GARB3"]);
   h.escrow.getDisputeThreshold.mockReset();
   h.escrow.getDisputeThreshold.mockResolvedValue(2);
+  h.escrow.getPanelVersion.mockReset();
+  h.escrow.getPanelVersion.mockResolvedValue(1);
   h.escrow.getDisputeRecord.mockReset();
   h.escrow.getDisputeRecord.mockResolvedValue(null);
   h.escrow.approveDisputeSplit.mockReset();
@@ -162,10 +201,27 @@ beforeEach(() => {
   h.escrow.lastFailure = null;
   h.fetchJobs.mockReset();
   h.fetchJobs.mockResolvedValue([]);
+  h.fetchJobByEscrow.mockReset();
+  h.fetchJobByEscrow.mockImplementation(async (escrowId: string | number | bigint) => {
+    const jobs = (await h.fetchJobs()) as Array<Record<string, unknown>>;
+    const match = jobs.find(
+      (j) =>
+        j.escrowId !== undefined &&
+        j.escrowId !== null &&
+        BigInt(j.escrowId as string | number | bigint) === BigInt(escrowId),
+    );
+    return match ?? (jobs.length > 0 && jobs[0].escrowId === undefined ? jobs[0] : null);
+  });
   h.authenticate.mockClear();
   h.recordRating.mockClear();
   h.escrow.openDispute.mockReset();
   h.escrow.openDispute.mockResolvedValue({ hash: "DISPUTEHASH", disputeId: 3n });
+  h.escrow.raiseDispute.mockReset();
+  h.escrow.raiseDispute.mockResolvedValue({ hash: "RAISEHASH", disputeId: 3n });
+  h.escrow.resolveDispute.mockReset();
+  h.escrow.resolveDispute.mockResolvedValue({ hash: "RESOLVEHASH", result: undefined });
+  h.requestDisputeResolve.mockReset();
+  h.requestDisputeResolve.mockResolvedValue({ xdr: "resolve-xdr" });
   h.createDispute.mockReset();
   h.createDispute.mockResolvedValue({
     dispute: { id: "dispute-1", jobId: "job-1", onChainId: null, status: "RAISED", reason: "x" },
@@ -173,12 +229,44 @@ beforeEach(() => {
   });
   h.linkDisputeId.mockReset();
   h.linkDisputeId.mockResolvedValue({ id: "dispute-1", onChainId: 3 });
+  h.reconcileDispute.mockReset();
+  h.reconcileDispute.mockResolvedValue({
+    dispute: { id: "dispute-1", jobId: "job-1", onChainId: "3", status: "RAISED", reason: "x" },
+    reconciled: true,
+    onChainId: "3",
+    verifiedAt: "2026-12-16T00:00:00.000Z",
+  });
+  localStorage.clear();
   h.fetchDisputeEvidence.mockReset();
-  h.fetchDisputeEvidence.mockResolvedValue([]);
+  h.fetchDisputeEvidence.mockResolvedValue({
+    evidence: [],
+    pageInfo: { limit: 20, hasMore: false, nextCursor: null },
+    limits: { maxItems: 30, maxBytesPerItem: 2 * 1024 * 1024, maxTotalBytes: 20 * 1024 * 1024 },
+    usage: { items: 0, totalBytes: 0 },
+  });
+  h.fetchDisputeEvidenceContent.mockReset();
   h.addDisputeEvidence.mockReset();
+  h.fetchDisputeApprovals.mockReset();
+  h.fetchDisputeApprovals.mockResolvedValue({
+    disputeId: "dispute-1",
+    onChainId: "1",
+    panelVersion: 1,
+    threshold: 2,
+    panel: ["GARB1", "GARB2"],
+    approvals: [],
+  });
+  h.fetchDisputeEconomics.mockReset();
+  h.fetchDisputeEconomics.mockResolvedValue({
+    bondAmount: "0",
+    maxActiveDisputesPerAddress: 5,
+    asset: "base units of the job escrow token",
+  });
 });
 
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+});
 
 /** Render the page and wait for the rating form to appear. */
 async function renderCompleted(): Promise<void> {
@@ -207,7 +295,7 @@ describe("JobDetail actions", () => {
     h.escrow.releaseMilestone.mockReset();
     h.escrow.releaseMilestone.mockResolvedValue({ hash: "RELEASEHASH", result: undefined });
     h.escrow.openDispute.mockReset();
-    h.escrow.openDispute.mockResolvedValue({ hash: "DISPUTEHASH", result: undefined });
+    h.escrow.openDispute.mockResolvedValue({ hash: "DISPUTEHASH", disputeId: 3n });
   });
 
   it("releases a milestone for the client and links the transaction", async () => {
@@ -271,7 +359,9 @@ describe("JobDetail actions", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Open dispute" }));
 
-    await waitFor(() => expect(h.escrow.openDispute).toHaveBeenCalledWith(7n, reason));
+    await waitFor(() =>
+      expect(h.escrow.openDispute).toHaveBeenCalledWith(7n, reason, expect.any(Object)),
+    );
   });
 
   it("does not offer a dispute to a wallet with no stake in the job", async () => {
@@ -458,6 +548,142 @@ describe("JobDetail dispute timelock", () => {
   });
 });
 
+describe("JobDetail per-milestone reclaim (#402)", () => {
+  /** Two funded milestones: the first overdue, the second still current. */
+  const twoMilestones = {
+    ...ACTIVE,
+    milestones: [
+      {
+        amount: 10_000_000n,
+        released: false,
+        released_amount: 0n,
+        deadline: BigInt(nowSeconds() - 60),
+      },
+      {
+        amount: 10_000_000n,
+        released: false,
+        released_amount: 0n,
+        deadline: BigInt(nowSeconds() + 86_400),
+      },
+    ],
+  };
+
+  it("shows a reclaim button for the client on an overdue milestone", async () => {
+    h.escrow.getEscrow.mockResolvedValue(twoMilestones);
+    h.wallet.publicKey = CLIENT;
+    render(<JobDetail />);
+
+    await screen.findByRole("button", { name: "Reclaim milestone" });
+  });
+
+  it("does not offer reclaim while the milestone deadline is still ahead", async () => {
+    h.escrow.getEscrow.mockResolvedValue(ACTIVE);
+    h.wallet.publicKey = CLIENT;
+    render(<JobDetail />);
+
+    await screen.findByText("Milestones");
+    expect(screen.queryByRole("button", { name: "Reclaim milestone" })).toBeNull();
+  });
+
+  it("does not offer reclaim to the freelancer", async () => {
+    h.escrow.getEscrow.mockResolvedValue(twoMilestones);
+    h.wallet.publicKey = FREELANCER;
+    render(<JobDetail />);
+
+    await screen.findByText("Milestones");
+    expect(screen.queryByRole("button", { name: "Reclaim milestone" })).toBeNull();
+  });
+
+  it("does not offer reclaim on a milestone that is already released", async () => {
+    h.escrow.getEscrow.mockResolvedValue({
+      ...twoMilestones,
+      milestones: [
+        {
+          amount: 10_000_000n,
+          released: true,
+          released_amount: 10_000_000n,
+          deadline: BigInt(nowSeconds() - 60),
+        },
+      ],
+    });
+    h.wallet.publicKey = CLIENT;
+    render(<JobDetail />);
+
+    await screen.findByText("Milestones");
+    expect(screen.queryByRole("button", { name: "Reclaim milestone" })).toBeNull();
+  });
+
+  it("confirms before submitting escrow.reclaim_milestone", async () => {
+    h.escrow.getEscrow.mockResolvedValue(twoMilestones);
+    h.wallet.publicKey = CLIENT;
+    render(<JobDetail />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Reclaim milestone" }));
+    // Nothing is submitted until the confirmation modal is accepted.
+    expect(h.escrow.reclaimMilestone).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Milestone Reclaim" }));
+
+    await waitFor(() => expect(h.escrow.reclaimMilestone).toHaveBeenCalledWith(7n, 0));
+    const tx = await screen.findByRole("link", { name: /RECLAIMMILES/ });
+    expect(tx.getAttribute("href")).toBe(
+      "https://stellar.expert/tx/RECLAIMMILESTONEHASH",
+    );
+  });
+});
+
+describe("JobDetail unfunded cancellation (#402)", () => {
+  /** An escrow that was created but never funded. */
+  const CREATED = {
+    ...COMPLETED,
+    status: "Created",
+    milestones: [
+      { amount: 20_000_000n, released: false, released_amount: 0n, deadline: 0n },
+    ],
+  };
+
+  it("offers the client a cancel action on an unfunded escrow", async () => {
+    h.escrow.getEscrow.mockResolvedValue(CREATED);
+    h.wallet.publicKey = CLIENT;
+    render(<JobDetail />);
+
+    await screen.findByRole("button", { name: "Cancel escrow" });
+  });
+
+  it("does not offer cancellation to the freelancer", async () => {
+    h.escrow.getEscrow.mockResolvedValue(CREATED);
+    h.wallet.publicKey = FREELANCER;
+    render(<JobDetail />);
+
+    await screen.findByText("Milestones");
+    expect(screen.queryByRole("button", { name: "Cancel escrow" })).toBeNull();
+  });
+
+  it("does not offer cancellation once the escrow is funded", async () => {
+    h.escrow.getEscrow.mockResolvedValue(ACTIVE);
+    h.wallet.publicKey = CLIENT;
+    render(<JobDetail />);
+
+    await screen.findByText("Milestones");
+    expect(screen.queryByRole("button", { name: "Cancel escrow" })).toBeNull();
+  });
+
+  it("confirms before submitting escrow.cancel and then refreshes the escrow", async () => {
+    h.escrow.getEscrow.mockResolvedValue(CREATED);
+    h.wallet.publicKey = CLIENT;
+    render(<JobDetail />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel escrow" }));
+    expect(h.escrow.cancelEscrow).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Cancellation" }));
+
+    await waitFor(() => expect(h.escrow.cancelEscrow).toHaveBeenCalledWith(7n));
+    const tx = await screen.findByRole("link", { name: /CANCELEX/ });
+    expect(tx.getAttribute("href")).toBe("https://stellar.expert/tx/CANCELEXHASH");
+  });
+});
+
 describe("JobDetail expired escrow reclaim (#82)", () => {
   /** An Active escrow whose expiry has passed. */
   const expired = {
@@ -615,15 +841,24 @@ describe("JobDetail opening a dispute", () => {
 
     // One user action, two contract calls: open_dispute freezes the escrow and
     // raise mints the dispute the panel rules on (#86).
-    await waitFor(() => expect(h.escrow.openDispute).toHaveBeenCalledWith(7n, REASON));
+    await waitFor(() =>
+      expect(h.escrow.openDispute).toHaveBeenCalledWith(7n, REASON, expect.any(Object)),
+    );
     // The reason and the returned id land on the same off-chain row.
     await waitFor(() =>
       expect(h.createDispute).toHaveBeenCalledWith(
-        { jobId: "job-1", reason: REASON },
+        { jobId: "job-1", reason: REASON, txHash: "DISPUTEHASH" },
         "jwt-1",
       ),
     );
-    await waitFor(() => expect(h.linkDisputeId).toHaveBeenCalledWith("dispute-1", 3n, "jwt-1"));
+    await waitFor(() =>
+      expect(h.linkDisputeId).toHaveBeenCalledWith(
+        "dispute-1",
+        3n,
+        "jwt-1",
+        "DISPUTEHASH",
+      ),
+    );
 
     const tx = await screen.findByRole("link", { name: /DISPUTEHASH/ });
     expect(tx.getAttribute("href")).toBe("https://stellar.expert/tx/DISPUTEHASH");
@@ -658,10 +893,13 @@ describe("JobDetail opening a dispute", () => {
     });
     fireEvent.submit(disputeForm());
 
-    await waitFor(() => expect(h.escrow.openDispute).toHaveBeenCalledWith(7n, REASON));
+    await waitFor(() =>
+      expect(h.escrow.openDispute).toHaveBeenCalledWith(7n, REASON, expect.any(Object)),
+    );
     expect(h.createDispute).not.toHaveBeenCalled();
     await screen.findByText(/no off-chain record, so the reason was not stored/i);
   });
+
 });
 
 describe("JobDetail dispute evidence (Issue #78)", () => {
@@ -748,7 +986,7 @@ describe("JobDetail direct by-escrow lookup (Issue #252)", () => {
     render(<JobDetail />);
 
     await waitFor(() => {
-      expect(h.fetchJobByEscrow).toHaveBeenCalledWith(7n);
+      expect(h.fetchJobByEscrow).toHaveBeenCalledWith(7n, CLIENT);
     });
     // Verifies the redundant dual 100-item fetchJobs calls are eliminated
     expect(h.fetchJobs).not.toHaveBeenCalled();
@@ -861,12 +1099,35 @@ describe("JobDetail partial milestone release (Issue #256)", () => {
         id: "job-1",
         disputes: [{ id: "dispute-1", onChainId: "1", status: "RESOLVED" }],
       });
+      h.fetchDisputeApprovals.mockResolvedValue({
+        disputeId: "dispute-1",
+        onChainId: "1",
+        panelVersion: 1,
+        threshold: 1,
+        panel: ["GARB11111111111111111111111111111111111111111111111111111111"],
+        approvals: [
+          {
+            id: "appr-1",
+            panelVersion: 1,
+            arbitrator: "GARB11111111111111111111111111111111111111111111111111111111",
+            clientShare: "50",
+            freelancerShare: "50",
+            txHash: "TXHASH",
+            ledger: 42,
+            eventId: "evt-1",
+            approvedAt: "2026-01-02T00:00:00.000Z",
+            validForActivePanel: true,
+          },
+        ],
+      });
 
       render(<JobDetail />);
 
       expect(
-        await screen.findByText(/Resolution threshold reached \(1 of 1 approvals\)\. Dispute resolution confirmed\./),
+        await screen.findByText(/Dispute resolution confirmed on-chain with 1 recorded approval for the active panel\./),
       ).toBeTruthy();
+      expect(await screen.findByText("Recorded Approvals")).toBeTruthy();
+      expect(screen.getByText("Active panel")).toBeTruthy();
     });
 
     it("allows a logged-in panel arbitrator to view split proposal and cast vote", async () => {
@@ -907,3 +1168,627 @@ describe("JobDetail partial milestone release (Issue #256)", () => {
   });
 });
 
+const ARBITRATOR = "GARB1";
+
+function disputeRecordData(overrides: Record<string, unknown> = {}) {
+  return {
+    escrow_id: 7n,
+    escrow_contract: "ESCROW",
+    raised_by: CLIENT,
+    reason: "The milestone was never delivered",
+    status: "UnderReview",
+    raised_at: 1000n,
+    client_share: 0n,
+    freelancer_share: 0n,
+    ...overrides,
+  };
+}
+
+function linkedDisputeJob(overrides: Record<string, unknown> = {}) {
+  return { id: "job-1", escrowId: 7, disputes: [{ id: "dispute-1", status: "UNDER_REVIEW", ...overrides }] };
+}
+
+describe("JobDetail dispute ID linking (#511)", () => {
+  it("never substitutes the escrow id when onChainId is null, and disables voting", async () => {
+    h.wallet.publicKey = ARBITRATOR;
+    h.escrow.getEscrow.mockResolvedValue(DISPUTED);
+    h.fetchJobs.mockResolvedValue([linkedDisputeJob({ onChainId: null, status: "RAISED" })]);
+
+    render(<JobDetail />);
+
+    expect(await screen.findByText(/Dispute linking pending/i)).toBeTruthy();
+    expect(h.escrow.getDisputeRecord).not.toHaveBeenCalled();
+    expect(h.escrow.getDisputeRecord).not.toHaveBeenCalledWith(7n);
+    const approve = screen.getByRole("button", { name: "Approve Split" }) as HTMLButtonElement;
+    expect(approve.disabled).toBe(true);
+    fireEvent.click(approve);
+    expect(h.escrow.approveDisputeSplit).not.toHaveBeenCalled();
+    expect(h.escrow.resolveDispute).not.toHaveBeenCalled();
+  });
+
+  it("treats onChainDisputeId 0 as a valid independent ID", async () => {
+    h.wallet.publicKey = ARBITRATOR;
+    h.escrow.getEscrow.mockResolvedValue(DISPUTED);
+    h.escrow.getDisputeRecord.mockResolvedValue(disputeRecordData());
+    h.fetchJobs.mockResolvedValue([linkedDisputeJob({ onChainId: 0, status: "UNDER_REVIEW" })]);
+
+    render(<JobDetail />);
+
+    await waitFor(() => expect(h.escrow.getDisputeRecord).toHaveBeenCalledWith(0n));
+    expect(h.escrow.getDisputeRecord).not.toHaveBeenCalledWith(7n);
+    expect(screen.queryByText(/Dispute linking pending/i)).toBeNull();
+  });
+
+  it("queries and approves only with the confirmed on-chain dispute ID", async () => {
+    h.wallet.publicKey = ARBITRATOR;
+    h.escrow.getEscrow.mockResolvedValue(DISPUTED);
+    h.escrow.getDisputeRecord.mockResolvedValue(disputeRecordData({ status: "Raised" }));
+    h.fetchJobs.mockResolvedValue([linkedDisputeJob({ onChainId: "3", status: "RAISED" })]);
+
+    render(<JobDetail />);
+
+    await waitFor(() => expect(h.escrow.getDisputeRecord).toHaveBeenCalledWith(3n));
+    expect(h.escrow.getDisputeRecord).not.toHaveBeenCalledWith(7n);
+
+    fireEvent.click(screen.getByRole("button", { name: "Approve Split" }));
+    await waitFor(() =>
+      expect(h.escrow.approveDisputeSplit).toHaveBeenCalledWith(3n, 10_000_000n, 10_000_000n),
+    );
+    expect(h.escrow.approveDisputeSplit).not.toHaveBeenCalledWith(7n, expect.anything(), expect.anything());
+  });
+
+  it("lets a participant sync a missing on-chain dispute id (including 0)", async () => {
+    h.wallet.publicKey = CLIENT;
+    h.escrow.getEscrow.mockResolvedValue(DISPUTED);
+    h.fetchJobs.mockResolvedValue([linkedDisputeJob({ onChainId: null, status: "RAISED" })]);
+    h.linkDisputeId.mockResolvedValue({ id: "dispute-1", onChainId: 0, status: "RAISED" });
+    h.escrow.getDisputeRecord.mockResolvedValue(disputeRecordData());
+
+    render(<JobDetail />);
+
+    const input = await screen.findByLabelText(/On-chain dispute ID/i);
+    fireEvent.change(input, { target: { value: "0" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sync dispute ID" }));
+
+    await waitFor(() =>
+      expect(h.linkDisputeId).toHaveBeenCalledWith("dispute-1", 0n, "jwt-1"),
+    );
+    await waitFor(() => expect(h.escrow.getDisputeRecord).toHaveBeenCalledWith(0n));
+    expect(h.escrow.getDisputeRecord).not.toHaveBeenCalledWith(7n);
+  });
+
+  it("rejects a malformed dispute id in the sync form without calling the API", async () => {
+    h.wallet.publicKey = CLIENT;
+    h.escrow.getEscrow.mockResolvedValue(DISPUTED);
+    h.fetchJobs.mockResolvedValue([linkedDisputeJob({ onChainId: null, status: "RAISED" })]);
+
+    render(<JobDetail />);
+
+    fireEvent.change(await screen.findByLabelText(/On-chain dispute ID/i), {
+      target: { value: "-1" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Sync dispute ID" }));
+
+    expect((await screen.findByRole("alert")).textContent).toMatch(/valid non-negative/);
+    expect(h.linkDisputeId).not.toHaveBeenCalled();
+  });
+
+  it("does not offer the sync form to a non-participant", async () => {
+    h.wallet.publicKey = "GSTRANGER";
+    h.escrow.getEscrow.mockResolvedValue(DISPUTED);
+    h.fetchJobs.mockResolvedValue([linkedDisputeJob({ onChainId: null, status: "RAISED" })]);
+
+    render(<JobDetail />);
+
+    expect(await screen.findByText(/Only a job participant can sync/i)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Sync dispute ID" })).toBeNull();
+  });
+});
+
+describe("JobDetail dispute recovery (#509)", () => {
+  const REASON = "The final milestone was never delivered";
+
+  async function submitDispute(): Promise<void> {
+    fireEvent.change(await screen.findByLabelText(/Reason for the dispute/), {
+      target: { value: REASON },
+    });
+    const form = screen.getByRole("button", { name: "Open dispute" }).closest("form")!;
+    fireEvent.submit(form);
+  }
+
+  it("resumes at dispute.raise after open_dispute succeeded without reopening", async () => {
+    h.wallet.publicKey = CLIENT;
+    h.escrow.getEscrow.mockResolvedValue(ACTIVE);
+    h.fetchJobs.mockResolvedValue([{ id: "job-1", escrowId: 7, title: "t" }]);
+    h.escrow.openDispute.mockImplementation(
+      async (
+        _escrowId: bigint,
+        _reason: string,
+        options?: { onOpened?: (p: { openTxHash: string }) => void },
+      ) => {
+        options?.onOpened?.({ openTxHash: "OPENHASH" });
+        return undefined;
+      },
+    );
+
+    render(<JobDetail />);
+    await submitDispute();
+
+    expect(await screen.findByText(/Dispute setup incomplete/i)).toBeTruthy();
+    expect(screen.getByText(/has not been raised yet/i)).toBeTruthy();
+    const saved = JSON.parse(localStorage.getItem("pending_dispute_recovery")!) as Record<string, unknown>;
+    expect(saved.stage).toBe("opened");
+    expect(saved.escrowId).toBe("7");
+    expect(saved.dbJobId).toBe("job-1");
+    expect(saved.openTxHash).toBe("OPENHASH");
+    expect(saved.onChainDisputeId).toBeNull();
+    expect(h.createDispute).not.toHaveBeenCalled();
+
+    h.escrow.raiseDispute.mockResolvedValue({ hash: "RAISEHASH", disputeId: 3n });
+    fireEvent.click(screen.getByRole("button", { name: "Resume dispute setup" }));
+
+    await waitFor(() => expect(h.escrow.raiseDispute).toHaveBeenCalledWith(7n, REASON));
+    await waitFor(() => expect(h.createDispute).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(h.linkDisputeId).toHaveBeenCalledWith("dispute-1", 3n, "jwt-1", "RAISEHASH"),
+    );
+    expect(h.escrow.openDispute).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem("pending_dispute_recovery")).toBeNull();
+  });
+
+  it("persists the raised stage and resumes off-chain recording without raising twice", async () => {
+    h.wallet.publicKey = CLIENT;
+    h.escrow.getEscrow.mockResolvedValue(ACTIVE);
+    h.fetchJobs.mockResolvedValue([{ id: "job-1", escrowId: 7, title: "t" }]);
+    h.createDispute.mockRejectedValueOnce(new Error("Could not record the dispute (HTTP 500)"));
+
+    render(<JobDetail />);
+    await submitDispute();
+
+    await screen.findByText(/dispute is on-chain, but its record was not saved/i);
+    const saved = JSON.parse(localStorage.getItem("pending_dispute_recovery")!) as Record<string, unknown>;
+    expect(saved.stage).toBe("raised");
+    expect(saved.onChainDisputeId).toBe("3");
+    expect(saved.offChainDisputeId).toBeNull();
+    expect(h.escrow.raiseDispute).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Resume dispute setup" }));
+    await waitFor(() =>
+      expect(h.linkDisputeId).toHaveBeenCalledWith("dispute-1", 3n, "jwt-1", "DISPUTEHASH"),
+    );
+    expect(h.escrow.openDispute).toHaveBeenCalledTimes(1);
+    expect(h.escrow.raiseDispute).not.toHaveBeenCalled();
+    expect(h.createDispute).toHaveBeenCalledTimes(2);
+    expect(localStorage.getItem("pending_dispute_recovery")).toBeNull();
+  });
+
+  it("resumes only the link after the off-chain dispute was created", async () => {
+    h.wallet.publicKey = CLIENT;
+    h.escrow.getEscrow.mockResolvedValue(ACTIVE);
+    h.fetchJobs.mockResolvedValue([{ id: "job-1", escrowId: 7, title: "t" }]);
+    h.linkDisputeId.mockRejectedValueOnce(new Error("Could not sync the dispute id (HTTP 500)"));
+
+    render(<JobDetail />);
+    await submitDispute();
+
+    await screen.findByText(/dispute is on-chain, but its record was not saved/i);
+    const saved = JSON.parse(localStorage.getItem("pending_dispute_recovery")!) as Record<string, unknown>;
+    expect(saved.stage).toBe("recorded");
+    expect(saved.offChainDisputeId).toBe("dispute-1");
+    expect(saved.onChainDisputeId).toBe("3");
+    expect(saved.dbJobId).toBe("job-1");
+
+    h.linkDisputeId.mockResolvedValue(undefined);
+    fireEvent.click(screen.getByRole("button", { name: "Resume dispute setup" }));
+
+    await waitFor(() => expect(h.linkDisputeId).toHaveBeenCalledTimes(2));
+    expect(h.linkDisputeId).toHaveBeenLastCalledWith(
+      "dispute-1",
+      3n,
+      "jwt-1",
+      "DISPUTEHASH",
+    );
+    expect(h.createDispute).toHaveBeenCalledTimes(1);
+    expect(h.escrow.openDispute).toHaveBeenCalledTimes(1);
+    expect(h.escrow.raiseDispute).not.toHaveBeenCalled();
+    expect(localStorage.getItem("pending_dispute_recovery")).toBeNull();
+  });
+});
+
+describe("JobDetail dispute finalization (#512)", () => {
+  async function renderResolvable(overrides: {
+    status?: string;
+    onChainId?: string | number | null;
+    arbitrators?: string[];
+    buttonName?: string;
+  } = {}) {
+    const status = overrides.status ?? "UnderReview";
+    h.wallet.publicKey = ARBITRATOR;
+    h.escrow.getEscrow.mockResolvedValue(DISPUTED);
+    h.escrow.getArbitrators.mockResolvedValue(overrides.arbitrators ?? [ARBITRATOR, "GARB2"]);
+    h.escrow.getDisputeThreshold.mockResolvedValue(2);
+    h.escrow.getDisputeRecord.mockResolvedValue(disputeRecordData({ status }));
+    h.fetchJobs.mockResolvedValue([
+      linkedDisputeJob({
+        onChainId: overrides.onChainId === undefined ? "3" : overrides.onChainId,
+        status: "UNDER_REVIEW",
+      }),
+    ]);
+    render(<JobDetail />);
+    await screen.findByRole("button", { name: overrides.buttonName ?? "Finalize Resolution" });
+  }
+
+  it("validates the split with the API, signs arbitrate with the on-chain dispute id, and shows the result", async () => {
+    await renderResolvable();
+
+    fireEvent.change(screen.getByLabelText(/Client Share/), { target: { value: "25" } });
+    fireEvent.click(screen.getByRole("button", { name: "Finalize Resolution" }));
+
+    await waitFor(() => expect(h.requestDisputeResolve).toHaveBeenCalledTimes(1));
+    expect(h.requestDisputeResolve).toHaveBeenCalledWith(
+      "dispute-1",
+      { clientShare: 0.5, freelancerShare: 1.5 },
+      "jwt-1",
+    );
+    await waitFor(() =>
+      expect(h.escrow.resolveDispute).toHaveBeenCalledWith(3n, 5_000_000n, 15_000_000n),
+    );
+    expect(h.escrow.resolveDispute).not.toHaveBeenCalledWith(7n, expect.anything(), expect.anything());
+    expect(await screen.findByText(/Dispute #3 finalized on-chain/i)).toBeTruthy();
+    const saved = JSON.parse(localStorage.getItem("dispute_resolution_tx")!) as Record<string, unknown>;
+    expect(saved).toMatchObject({
+      wallet: ARBITRATOR,
+      disputeId: "dispute-1",
+      onChainDisputeId: "3",
+      txHash: "RESOLVEHASH",
+      status: "confirmed",
+      clientShare: "0.5",
+      freelancerShare: "1.5",
+    });
+  });
+
+  it("shows an error and does not submit when the API rejects the resolution", async () => {
+    h.requestDisputeResolve.mockRejectedValueOnce(
+      new Error("Only a configured arbitrator can resolve a dispute"),
+    );
+    await renderResolvable();
+
+    fireEvent.click(screen.getByRole("button", { name: "Finalize Resolution" }));
+
+    expect(await screen.findByText("Only a configured arbitrator can resolve a dispute")).toBeTruthy();
+    expect(h.escrow.resolveDispute).not.toHaveBeenCalled();
+    expect(localStorage.getItem("dispute_resolution_tx")).toBeNull();
+  });
+
+  it("reports a cancelled or unconfirmed wallet submission", async () => {
+    h.escrow.resolveDispute.mockResolvedValueOnce(undefined);
+    await renderResolvable();
+
+    fireEvent.click(screen.getByRole("button", { name: "Finalize Resolution" }));
+
+    expect(await screen.findByText(/Dispute resolution was not confirmed/i)).toBeTruthy();
+    expect(localStorage.getItem("dispute_resolution_tx")).toBeNull();
+  });
+
+  it("disables finalization until a panel approval has moved the dispute to UnderReview", async () => {
+    await renderResolvable({ status: "Raised" });
+
+    const button = screen.getByRole("button", { name: "Finalize Resolution" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(screen.getByTestId("resolve-disabled-reason").textContent).toMatch(
+      /At least one panel approval is required/i,
+    );
+    fireEvent.click(button);
+    expect(h.requestDisputeResolve).not.toHaveBeenCalled();
+    expect(h.escrow.resolveDispute).not.toHaveBeenCalled();
+  });
+
+  it("disables finalization when the dispute has no confirmed on-chain ID", async () => {
+    await renderResolvable({ onChainId: null });
+
+    const button = screen.getByRole("button", { name: "Finalize Resolution" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(screen.getByTestId("resolve-disabled-reason").textContent).toMatch(
+      /not linked to a confirmed on-chain dispute ID/i,
+    );
+    expect(h.escrow.getDisputeRecord).not.toHaveBeenCalledWith(7n);
+  });
+
+  it("disables finalization for an already resolved dispute", async () => {
+    await renderResolvable({ status: "Resolved" });
+
+    const button = screen.getByRole("button", { name: "Finalize Resolution" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+  });
+
+  it("blocks a duplicate finalization while the first is pending", async () => {
+    h.escrow.isPending.mockReturnValue(true);
+    await renderResolvable({ buttonName: "Finalizing…" });
+
+    const button = screen.getByRole("button", { name: "Finalizing…" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(button.getAttribute("aria-busy")).toBe("true");
+    fireEvent.click(button);
+    expect(h.escrow.resolveDispute).not.toHaveBeenCalled();
+  });
+
+  it("explains that only a panel arbitrator can finalize", async () => {
+    h.wallet.publicKey = CLIENT;
+    h.escrow.getEscrow.mockResolvedValue(DISPUTED);
+    h.escrow.getArbitrators.mockResolvedValue([ARBITRATOR, "GARB2"]);
+    h.escrow.getDisputeRecord.mockResolvedValue(disputeRecordData());
+    h.fetchJobs.mockResolvedValue([linkedDisputeJob({ onChainId: "3", status: "UNDER_REVIEW" })]);
+
+    render(<JobDetail />);
+
+    expect(await screen.findByText(/Only an arbitrator panel member can finalize/i)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Finalize Resolution" })).toBeNull();
+  });
+});
+
+describe("JobDetail deliverable upload safeguards (Issue #451)", () => {
+  const VERIFIER = "GBPLJHDI6RPLS4EEJJTM7EVEV3UNTXLFAACWA63QSTHGLWH5RO3LQ75B";
+
+  beforeEach(() => {
+    h.wallet.publicKey = FREELANCER;
+    h.escrow.getEscrow.mockResolvedValue(ACTIVE);
+    h.fetchJobByEscrow.mockResolvedValue({ id: "job-1", escrowId: 7 });
+    h.fetchJob.mockReset();
+    h.fetchJob.mockResolvedValue({
+      id: "job-1",
+      milestones: [{ id: "m-1", index: 0, deliverables: [] }],
+    });
+    h.uploadJobMilestoneDeliverable.mockReset();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function openDeliverableForm(): Promise<HTMLInputElement> {
+    render(<JobDetail />);
+    const attach = await screen.findByRole("button", { name: "Attach Deliverable" });
+    fireEvent.click(attach);
+    return screen.getByLabelText(/Select File/) as HTMLInputElement;
+  }
+
+  function oversizedPdf(): File {
+    const file = new File(["x"], "huge.pdf", { type: "application/pdf" });
+    Object.defineProperty(file, "size", { value: 5 * 1024 * 1024 + 1 });
+    return file;
+  }
+
+  function submitDeliverableForm(): void {
+    const button = screen.getByRole("button", { name: /Upload|Retry|Uploading/ });
+    const form = button.closest("form");
+    if (!form) throw new Error("deliverable form not found");
+    fireEvent.submit(form);
+  }
+
+  it("rejects an oversized file before FileReader or the API runs", async () => {
+    const readSpy = vi
+      .spyOn(FileReader.prototype, "readAsDataURL")
+      .mockImplementation(() => {});
+    const input = await openDeliverableForm();
+
+    fireEvent.change(input, { target: { files: [oversizedPdf()] } });
+
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("too large");
+    expect(readSpy).not.toHaveBeenCalled();
+    expect(h.uploadJobMilestoneDeliverable).not.toHaveBeenCalled();
+    expect(
+      (screen.getByRole("button", { name: "Upload Deliverable" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it("shows progress, disables controls during upload and refreshes deliverables on success", async () => {
+    let finishRead: (() => void) | undefined;
+    vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementation(function (
+      this: FileReader,
+    ) {
+      Object.defineProperty(this, "result", {
+        configurable: true,
+        value: "data:application/pdf;base64,JVBERi0=",
+      });
+      queueMicrotask(() => {
+        this.onprogress?.({
+          lengthComputable: true,
+          loaded: 40,
+          total: 100,
+        } as ProgressEvent<FileReader>);
+        finishRead = () => {
+          this.onload?.(new ProgressEvent("load") as ProgressEvent<FileReader>);
+        };
+      });
+    });
+    let resolveUpload: ((value: unknown) => void) | undefined;
+    h.uploadJobMilestoneDeliverable.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveUpload = resolve;
+        }),
+    );
+
+    const input = await openDeliverableForm();
+    const file = new File(["hello"], "brief.pdf", { type: "application/pdf" });
+    fireEvent.change(input, { target: { files: [file] } });
+    fireEvent.change(screen.getByLabelText(/Description \(optional\)/), {
+      target: { value: "Final notes" },
+    });
+    submitDeliverableForm();
+
+    const progress = await screen.findByRole("progressbar", {
+      name: "Deliverable upload progress",
+    });
+    await waitFor(() => expect(progress.getAttribute("value")).toBe("40"));
+    expect(screen.getByRole("status").textContent).toContain("Reading file");
+    const busyButton = screen.getByRole("button", {
+      name: "Uploading…",
+    }) as HTMLButtonElement;
+    expect(busyButton.disabled).toBe(true);
+    expect(input.disabled).toBe(true);
+
+    await act(async () => {
+      finishRead?.();
+    });
+    await waitFor(() =>
+      expect(h.uploadJobMilestoneDeliverable).toHaveBeenCalledWith(
+        "job-1",
+        0,
+        expect.objectContaining({
+          fileName: "brief.pdf",
+          fileUrl: "data:application/pdf;base64,JVBERi0=",
+          description: "Final notes",
+        }),
+        "jwt-1",
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      ),
+    );
+    expect(screen.getByRole("status").textContent).toContain("Uploading");
+
+    h.fetchJob.mockResolvedValue({
+      id: "job-1",
+      milestones: [
+        {
+          id: "m-1",
+          index: 0,
+          deliverables: [
+            {
+              id: "d-server",
+              milestoneId: "m-1",
+              fileName: "persisted-after-refresh.pdf",
+              fileUrl: "data:application/pdf;base64,JVBERi0=",
+              description: "Final notes",
+              createdAt: "2026-12-17T12:00:00.000Z",
+            },
+          ],
+        },
+      ],
+    });
+    await act(async () => {
+      resolveUpload?.({
+        id: "d-new",
+        milestoneId: "m-1",
+        fileName: "optimistic.pdf",
+        fileUrl: "data:application/pdf;base64,JVBERi0=",
+        createdAt: "2026-12-17T12:00:00.000Z",
+      });
+    });
+
+    expect(await screen.findByText("persisted-after-refresh.pdf")).toBeTruthy();
+    expect(h.fetchJob).toHaveBeenLastCalledWith("job-1", FREELANCER);
+    expect(await screen.findByText("Deliverable attached successfully!")).toBeTruthy();
+  });
+
+  it("surfaces the server validation error and keeps the file for retry", async () => {
+    vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementation(function (
+      this: FileReader,
+    ) {
+      Object.defineProperty(this, "result", {
+        configurable: true,
+        value: "data:application/pdf;base64,JVBERi0=",
+      });
+      queueMicrotask(() => {
+        this.onload?.(new ProgressEvent("load") as ProgressEvent<FileReader>);
+      });
+    });
+    h.uploadJobMilestoneDeliverable.mockRejectedValueOnce(
+      new Error("Deliverable file is too large. The maximum size is 5 MB."),
+    );
+
+    const input = await openDeliverableForm();
+    const file = new File(["hello"], "retry.pdf", { type: "application/pdf" });
+    fireEvent.change(input, { target: { files: [file] } });
+    submitDeliverableForm();
+
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "Deliverable file is too large. The maximum size is 5 MB.",
+    );
+    const retry = screen.getByRole("button", { name: "Retry Upload" }) as HTMLButtonElement;
+    expect(retry.disabled).toBe(false);
+    expect(input.disabled).toBe(false);
+    expect(screen.queryByRole("progressbar", { name: "Deliverable upload progress" })).toBeNull();
+
+    h.uploadJobMilestoneDeliverable.mockResolvedValueOnce({
+      id: "d-new",
+      milestoneId: "m-1",
+      fileName: "retry.pdf",
+      fileUrl: "data:application/pdf;base64,JVBERi0=",
+      createdAt: "2026-12-17T12:00:00.000Z",
+    });
+    expect(retry.closest("form")).toBeTruthy();
+    submitDeliverableForm();
+
+    await waitFor(() => expect(h.uploadJobMilestoneDeliverable).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("Deliverable attached successfully!")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("aborts an in-flight FileReader when the page unmounts", async () => {
+    vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementation(() => {});
+    const abortSpy = vi
+      .spyOn(FileReader.prototype, "abort")
+      .mockImplementation(() => {});
+    const { unmount } = render(<JobDetail />);
+    fireEvent.click(await screen.findByRole("button", { name: "Attach Deliverable" }));
+    const input = screen.getByLabelText(/Select File/) as HTMLInputElement;
+    fireEvent.change(input, {
+      target: { files: [new File(["hello"], "brief.pdf", { type: "application/pdf" })] },
+    });
+    submitDeliverableForm();
+    await waitFor(() =>
+      expect(screen.getByRole("progressbar", { name: "Deliverable upload progress" })).toBeTruthy(),
+    );
+
+    unmount();
+
+    expect(abortSpy).toHaveBeenCalled();
+  });
+
+  it("aborts and resets an in-flight upload when the wallet changes", async () => {
+    vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementation(() => {});
+    const abortSpy = vi
+      .spyOn(FileReader.prototype, "abort")
+      .mockImplementation(() => {});
+    const { rerender } = render(<JobDetail />);
+    fireEvent.click(await screen.findByRole("button", { name: "Attach Deliverable" }));
+    const input = screen.getByLabelText(/Select File/) as HTMLInputElement;
+    fireEvent.change(input, {
+      target: { files: [new File(["hello"], "brief.pdf", { type: "application/pdf" })] },
+    });
+    submitDeliverableForm();
+    await waitFor(() =>
+      expect(screen.getByRole("progressbar", { name: "Deliverable upload progress" })).toBeTruthy(),
+    );
+
+    h.wallet.publicKey = CLIENT;
+    rerender(<JobDetail />);
+
+    expect(abortSpy).toHaveBeenCalled();
+    expect(screen.queryByRole("progressbar", { name: "Deliverable upload progress" })).toBeNull();
+  });
+
+  it("displays verification source, verifier and timestamp on the job detail", async () => {
+    h.wallet.publicKey = CLIENT;
+    const verifiedAt = "2026-12-17T12:00:00.000Z";
+    const verifiedJob = {
+      id: "job-1",
+      escrowId: 7,
+      isVerified: true,
+      verificationSource: "SCF Grant",
+      verifiedBy: VERIFIER,
+      verifiedAt,
+    };
+    h.fetchJobByEscrow.mockResolvedValue(verifiedJob);
+    h.fetchJob.mockResolvedValue(verifiedJob);
+
+    render(<JobDetail />);
+
+    const provenance = await screen.findByTestId("verification-provenance");
+    expect(provenance.textContent).toContain("Verified by");
+    expect(provenance.querySelector(`code[title="${VERIFIER}"]`)).toBeTruthy();
+    expect(provenance.querySelector("time")?.getAttribute("dateTime")).toBe(verifiedAt);
+    expect(screen.getByText("SCF Grant")).toBeTruthy();
+  });
+});

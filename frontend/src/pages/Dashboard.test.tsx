@@ -33,6 +33,8 @@ const h = vi.hoisted(() => ({
   // The bookmark list is authenticated and loaded when a wallet connects (#71).
   authenticate: vi.fn(async () => "jwt-1"),
   fetchSavedJobs: vi.fn(async () => [] as unknown[]),
+  // The hook reads the bookmark list a page at a time (#459).
+  fetchSavedJobsPage: vi.fn(),
   saveJob: vi.fn(async () => undefined),
   unsaveJob: vi.fn(async () => undefined),
   // Fiat estimates read an external price feed (#76); this is what it returned.
@@ -59,7 +61,7 @@ vi.mock("../lib/api", () => ({
   assignFreelancer: h.assignFreelancer,
   cancelJob: h.cancelJob,
   authenticate: h.authenticate,
-  fetchSavedJobs: h.fetchSavedJobs,
+  fetchSavedJobsPage: h.fetchSavedJobsPage,
   saveJob: h.saveJob,
   unsaveJob: h.unsaveJob,
 }));
@@ -105,6 +107,7 @@ function lastQuery(): unknown {
 }
 
 beforeEach(() => {
+  window.history.replaceState({}, "", "/");
   h.navigate.mockClear();
   h.fetchJobs.mockReset();
   h.fetchJobs.mockResolvedValue([]);
@@ -116,6 +119,15 @@ beforeEach(() => {
   h.cancelJob.mockReset();
   h.fetchSavedJobs.mockReset();
   h.fetchSavedJobs.mockResolvedValue([]);
+  // By default the whole bookmark list is one page, as `fetchSavedJobs` returns it.
+  h.fetchSavedJobsPage.mockReset();
+  h.fetchSavedJobsPage.mockImplementation(async () => {
+    const data = (await h.fetchSavedJobs()) as JobApi[];
+    return {
+      data,
+      pagination: { total: data.length, page: 1, limit: 20, totalPages: 1, hasMore: false },
+    };
+  });
   h.saveJob.mockClear();
   h.unsaveJob.mockClear();
   h.wallet.publicKey = null;
@@ -325,6 +337,33 @@ describe("Dashboard job list", () => {
     // The bookmark list replaces the paginated one rather than merging with it.
     expect(await screen.findByText("Bookmarked job")).toBeTruthy();
     expect(screen.queryByText("Landing page redesign")).toBeNull();
+  });
+
+  it("loads more saved jobs without repeating the ones already shown", async () => {
+    h.wallet.publicKey = CLIENT;
+    h.fetchJobs.mockResolvedValue([job()]);
+    const first = job({ id: "job-8", title: "First saved", escrowId: 8 });
+    const second = job({ id: "job-9", title: "Second saved", escrowId: 9 });
+    h.fetchSavedJobsPage
+      .mockResolvedValueOnce({
+        data: [first],
+        pagination: { total: 2, page: 1, limit: 1, totalPages: 2, hasMore: true },
+      })
+      .mockResolvedValueOnce({
+        data: [first, second],
+        pagination: { total: 2, page: 2, limit: 1, totalPages: 2, hasMore: false },
+      });
+    render(<Dashboard />);
+    await screen.findByText("Landing page redesign");
+
+    fireEvent.click(screen.getByLabelText(/Saved only/));
+    expect(await screen.findByText("First saved")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+
+    expect(await screen.findByText("Second saved")).toBeTruthy();
+    expect(screen.getAllByText("First saved")).toHaveLength(1);
+    expect(h.fetchSavedJobsPage.mock.calls[1][1]).toEqual({ page: 2 });
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
   });
 
   it("shows an empty state for a wallet with no bookmarks", async () => {
@@ -545,6 +584,157 @@ describe("Dashboard job list", () => {
   });
 });
 
+describe("Dashboard asset, date range and sort controls (Issue #454)", () => {
+  it("sends asset, date range and field sorting params to the API", async () => {
+    h.fetchJobs.mockResolvedValue([job()]);
+    render(<Dashboard />);
+    await screen.findByText("Landing page redesign");
+
+    fireEvent.change(screen.getByLabelText("Filter by asset"), {
+      target: { value: "XLM" },
+    });
+    fireEvent.change(screen.getByLabelText("Created after"), {
+      target: { value: "2026-01-01" },
+    });
+    fireEvent.change(screen.getByLabelText("Created before"), {
+      target: { value: "2026-02-01" },
+    });
+    fireEvent.change(screen.getByLabelText("Sort field"), {
+      target: { value: "totalAmount" },
+    });
+    fireEvent.change(screen.getByLabelText("Sort direction"), {
+      target: { value: "asc" },
+    });
+
+    await waitFor(() =>
+      expect(lastQuery()).toEqual({
+        status: undefined,
+        asset: "XLM",
+        createdAfter: "2026-01-01",
+        createdBefore: "2026-02-01",
+        sortBy: "totalAmount",
+        sortOrder: "asc",
+        page: 1,
+        limit: 10,
+      }),
+    );
+    // The active filter region exposes each selection and lets keyboard users
+    // remove them individually or clear everything.
+    const region = screen.getByRole("region", { name: "Active filters" });
+    expect(region.textContent).toContain("Asset: XLM");
+    expect(region.textContent).toContain("Created after: 2026-01-01");
+    expect(region.textContent).toContain("Created before: 2026-02-01");
+    expect(region.textContent).toContain("Sort field: totalAmount");
+    expect(region.textContent).toContain("Sort direction: asc");
+  });
+
+  it("resets pagination to page 1 when asset or date filters change", async () => {
+    const firstPage = Array.from({ length: 10 }, (_, i) =>
+      job({ id: `job-${i}`, escrowId: i, title: `Job ${i}` }),
+    );
+    h.fetchJobs
+      .mockResolvedValueOnce(firstPage)
+      .mockResolvedValueOnce([job({ id: "job-10", escrowId: 10, title: "Job 10" })])
+      .mockResolvedValueOnce([job()]);
+    render(<Dashboard />);
+    await screen.findByText("Job 0");
+
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await screen.findByText("Job 10");
+    expect(lastQuery()).toEqual({ status: undefined, page: 2, limit: 10 });
+
+    fireEvent.change(screen.getByLabelText("Filter by asset"), {
+      target: { value: "USDC" },
+    });
+    await waitFor(() =>
+      expect(lastQuery()).toEqual({
+        status: undefined,
+        asset: "USDC",
+        page: 1,
+        limit: 10,
+      }),
+    );
+  });
+
+  it("clears all filters and restores defaults from the URL and controls", async () => {
+    window.history.replaceState(
+      {},
+      "",
+      "/?status=ACTIVE&asset=XLM&createdAfter=2026-01-01&sortBy=title&sortOrder=desc",
+    );
+    h.fetchJobs.mockResolvedValue([job()]);
+    render(<Dashboard />);
+    await screen.findByText("Landing page redesign");
+
+    expect(lastQuery()).toEqual({
+      status: "ACTIVE",
+      asset: "XLM",
+      createdAfter: "2026-01-01",
+      sortBy: "title",
+      sortOrder: "desc",
+      page: 1,
+      limit: 10,
+    });
+    expect((screen.getByLabelText("Filter by asset") as HTMLSelectElement).value).toBe("XLM");
+    expect((screen.getByLabelText("Created after") as HTMLInputElement).value).toBe("2026-01-01");
+    expect((screen.getByLabelText("Sort field") as HTMLSelectElement).value).toBe("title");
+    expect((screen.getByLabelText("Sort direction") as HTMLSelectElement).value).toBe("desc");
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear all filters" }));
+
+    await waitFor(() =>
+      expect(lastQuery()).toEqual({ status: undefined, page: 1, limit: 10 }),
+    );
+    await waitFor(() => expect(window.location.search).toBe(""));
+    expect((screen.getByLabelText("Filter by asset") as HTMLSelectElement).value).toBe("");
+    expect(screen.queryByRole("region", { name: "Active filters" })).toBeNull();
+  });
+
+  it("syncs filter changes into the URL for returning from a job", async () => {
+    h.fetchJobs.mockResolvedValue([job()]);
+    render(<Dashboard />);
+    await screen.findByText("Landing page redesign");
+
+    fireEvent.change(screen.getByLabelText("Filter by asset"), {
+      target: { value: "USDC" },
+    });
+    fireEvent.change(screen.getByLabelText("Sort field"), {
+      target: { value: "createdAt" },
+    });
+    fireEvent.change(screen.getByLabelText("Sort direction"), {
+      target: { value: "desc" },
+    });
+
+    await waitFor(() => {
+      const params = new URLSearchParams(window.location.search);
+      expect(params.get("asset")).toBe("USDC");
+      expect(params.get("sortBy")).toBe("createdAt");
+      expect(params.get("sortOrder")).toBe("desc");
+    });
+    expect(screen.getByRole("link", { name: "Open job #7" }).getAttribute("href")).toBe("/jobs/7");
+  });
+
+  it("shows a filter-specific empty state and clears filters from it", async () => {
+    h.fetchJobs.mockResolvedValue([]);
+    render(<Dashboard />);
+    await screen.findByText("No jobs found.");
+
+    fireEvent.change(screen.getByLabelText("Filter by asset"), {
+      target: { value: "XLM" },
+    });
+    expect(
+      await screen.findByText(/No jobs match the selected filters/),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+
+    await waitFor(() =>
+      expect(lastQuery()).toEqual({ status: undefined, page: 1, limit: 10 }),
+    );
+    expect(await screen.findByText(/No jobs have been posted yet/)).toBeTruthy();
+  });
+});
+
 describe("Dashboard open-by-id form", () => {
   it("navigates to the job with the typed id, trimmed", async () => {
     render(<Dashboard />);
@@ -721,7 +911,7 @@ describe("Dashboard proposals and applicants (Issue #63)", () => {
     expect(viewApplicantsBtn).toBeTruthy();
 
     fireEvent.click(viewApplicantsBtn);
-    await waitFor(() => expect(h.fetchProposals).toHaveBeenCalledWith("job-open-1", "jwt-1"));
+    await waitFor(() => expect(h.fetchProposals).toHaveBeenCalledWith("job-open-1", "jwt-1", CLIENT));
 
     expect(await screen.findByText("Pick me please")).toBeTruthy();
     const assignBtn = screen.getByRole("button", { name: "Assign" });

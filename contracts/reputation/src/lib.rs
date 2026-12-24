@@ -25,6 +25,8 @@
 //! read-only `decimals()` call on the escrow's token. `get_aggregate` is a single
 //! storage read with no cross-contract call (see the cost model in
 //! `docs/REPUTATION.md`).
+//! - The admin can upgrade the contract bytecode in place with `set_code`; the
+//!   contract address, ratings and aggregates are preserved.
 //! - Phase 3 (future work, not yet filed): skill-tag endorsements.
 
 #![no_std]
@@ -32,7 +34,7 @@
 use interface::{EscrowClient, EscrowData, EscrowStatus};
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, token::TokenClient,
-    Address, Env,
+    Address, BytesN, ContractExecutable, Env,
 };
 
 // ---------------------------------------------------------------------------
@@ -48,6 +50,11 @@ const TTL_EXTEND_TO: u32 = 90 * DAY_IN_LEDGERS;
 /// the token's own precision. In `u64` this tops out at ~1.8 × 10^12 whole
 /// tokens per escrow, versus ~18 for a raw 18-decimal base-unit amount.
 pub const WEIGHT_DECIMALS: u32 = 7;
+
+/// Delay between proposing a new escrow contract and applying it.
+pub const ESCROW_CONTRACT_TIMELOCK_SECONDS: u64 = 2 * 24 * 60 * 60;
+const STRKEY_LEN: u32 = 56;
+const ZERO_CONTRACT_STRKEY: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
 
 // ---------------------------------------------------------------------------
 // Data types
@@ -89,13 +96,56 @@ pub enum DataKey {
     RatingCounted(Address, Address, u64),
     /// ratee → the maintained weighted aggregate.
     Aggregate(Address),
+    /// The only address `init` accepts as admin, set by the constructor.
+    ExpectedAdmin,
+    /// Address a pending admin transfer is waiting on.
+    PendingAdmin,
     Admin,
     EscrowContract,
+    PendingEscrowContract,
+    Paused,
+}
+
+/// A proposed escrow contract and when it may be applied.
+#[contracttype]
+#[derive(Clone, PartialEq, Debug)]
+pub struct PendingEscrowContract {
+    pub new_contract: Address,
+    pub effective_at: u64,
 }
 
 // ---------------------------------------------------------------------------
 // Events
 // ---------------------------------------------------------------------------
+
+/// Admin proposed a new trusted escrow contract.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscrowContractProposed {
+    #[topic]
+    pub admin: Address,
+    pub new_contract: Address,
+    pub effective_at: u64,
+}
+
+/// Admin applied a proposed escrow contract after the timelock.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscrowContractUpdated {
+    #[topic]
+    pub admin: Address,
+    pub old_contract: Address,
+    pub new_contract: Address,
+}
+
+/// Admin cancelled a pending escrow contract rotation.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscrowContractCancelled {
+    #[topic]
+    pub admin: Address,
+    pub cancelled_contract: Address,
+}
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -109,6 +159,59 @@ pub struct Rated {
     pub count: u64,
     /// The ratee's weighted-aggregate total_score after this rating is recorded.
     pub total_score: u64,
+}
+
+/// Admin proposed a new admin; it takes effect only once the proposed address
+/// accepts (see `docs/EVENTS.md`).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferProposed {
+    #[topic]
+    pub admin: Address,
+    pub pending_admin: Address,
+}
+
+/// The proposed admin accepted and took over from the old admin.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferAccepted {
+    #[topic]
+    pub old_admin: Address,
+    pub new_admin: Address,
+}
+
+/// Admin cancelled a pending admin transfer.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferCancelled {
+    #[topic]
+    pub admin: Address,
+    pub pending_admin: Address,
+}
+
+/// Admin paused new ratings.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Paused {
+    #[topic]
+    pub admin: Address,
+}
+
+/// Admin resumed ratings.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Unpaused {
+    #[topic]
+    pub admin: Address,
+}
+
+/// Admin upgraded the contract bytecode in place (see `docs/EVENTS.md`).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CodeUpdated {
+    #[topic]
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -132,6 +235,20 @@ pub enum ReputationError {
     /// The escrow's token did not answer `decimals()`, so its amount cannot be
     /// normalized into a weight.
     TokenDecimalsUnavailable = 11,
+    /// The escrow contract is an account, the zero address, the admin or this
+    /// contract.
+    InvalidEscrowContract = 12,
+    /// There is no pending escrow contract rotation.
+    NoPendingEscrowContract = 13,
+    /// The rotation timelock has not elapsed yet.
+    EscrowContractTimelockActive = 14,
+    /// The escrow amount normalizes to a zero weight (a zero amount, or dust
+    /// below 10^-7 of a token), so the rating could never count (#475).
+    ZeroWeight = 15,
+    /// The contract is paused, so ratings cannot be submitted.
+    Paused = 16,
+    /// There is no pending admin transfer to accept or cancel.
+    NoPendingAdmin = 17,
 }
 
 // ---------------------------------------------------------------------------
@@ -143,12 +260,25 @@ pub struct ReputationContract;
 
 #[contractimpl]
 impl ReputationContract {
+    /// Runs inside the deploy transaction and records who may call `init`, so
+    /// nobody else can claim a freshly deployed contract in between.
+    pub fn __constructor(env: Env, admin: Address) {
+        env.storage()
+            .instance()
+            .set(&DataKey::ExpectedAdmin, &admin);
+    }
+
     /// One-time initialisation: set the admin and the trusted escrow contract.
     pub fn init(env: Env, admin: Address, escrow_contract: Address) -> Result<(), ReputationError> {
         admin.require_auth();
+        let expected: Option<Address> = env.storage().instance().get(&DataKey::ExpectedAdmin);
+        if expected != Some(admin.clone()) {
+            return Err(ReputationError::Unauthorized);
+        }
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(ReputationError::AlreadyInitialized);
         }
+        Self::validate_escrow_contract(&env, &admin, &escrow_contract)?;
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage()
             .instance()
@@ -157,8 +287,105 @@ impl ReputationContract {
         Ok(())
     }
 
-    /// Change the trusted escrow contract. Admin only.
+    /// Propose a new trusted escrow contract. Admin only. It takes effect
+    /// through `apply_escrow_contract` once the timelock has elapsed; proposing
+    /// again replaces the pending value and restarts the timelock.
     pub fn set_escrow_contract(env: Env, escrow_contract: Address) -> Result<(), ReputationError> {
+        let admin = Self::require_admin(&env)?;
+        Self::validate_escrow_contract(&env, &admin, &escrow_contract)?;
+        let effective_at = env
+            .ledger()
+            .timestamp()
+            .checked_add(ESCROW_CONTRACT_TIMELOCK_SECONDS)
+            .ok_or(ReputationError::Overflow)?;
+        env.storage().instance().set(
+            &DataKey::PendingEscrowContract,
+            &PendingEscrowContract {
+                new_contract: escrow_contract.clone(),
+                effective_at,
+            },
+        );
+        Self::extend_instance(&env);
+
+        EscrowContractProposed {
+            admin,
+            new_contract: escrow_contract,
+            effective_at,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Apply the pending escrow contract after the timelock. Admin only.
+    pub fn apply_escrow_contract(env: Env) -> Result<(), ReputationError> {
+        let admin = Self::require_admin(&env)?;
+        let pending: PendingEscrowContract = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingEscrowContract)
+            .ok_or(ReputationError::NoPendingEscrowContract)?;
+        if env.ledger().timestamp() < pending.effective_at {
+            return Err(ReputationError::EscrowContractTimelockActive);
+        }
+        let old_contract: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::EscrowContract)
+            .ok_or(ReputationError::NotInitialized)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::EscrowContract, &pending.new_contract);
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingEscrowContract);
+        Self::extend_instance(&env);
+
+        EscrowContractUpdated {
+            admin,
+            old_contract,
+            new_contract: pending.new_contract,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Cancel a pending escrow contract rotation. Admin only.
+    pub fn cancel_escrow_contract_change(env: Env) -> Result<(), ReputationError> {
+        let admin = Self::require_admin(&env)?;
+        let pending: PendingEscrowContract = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingEscrowContract)
+            .ok_or(ReputationError::NoPendingEscrowContract)?;
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingEscrowContract);
+        Self::extend_instance(&env);
+
+        EscrowContractCancelled {
+            admin,
+            cancelled_contract: pending.new_contract,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Current admin (view). Fails on an uninitialized instance.
+    pub fn admin(env: Env) -> Result<Address, ReputationError> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(ReputationError::NotInitialized)
+    }
+
+    /// Address a pending admin transfer is waiting on, if any (view).
+    pub fn pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    /// Step 1 of a two-step admin transfer: propose a new admin. Current admin
+    /// only. Proposing again replaces any earlier pending address.
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), ReputationError> {
         let admin: Address = env
             .storage()
             .instance()
@@ -167,9 +394,141 @@ impl ReputationContract {
         admin.require_auth();
         env.storage()
             .instance()
-            .set(&DataKey::EscrowContract, &escrow_contract);
+            .set(&DataKey::PendingAdmin, &new_admin);
         Self::extend_instance(&env);
+
+        AdminTransferProposed {
+            admin,
+            pending_admin: new_admin,
+        }
+        .publish(&env);
         Ok(())
+    }
+
+    /// Step 2: the proposed admin accepts and becomes the admin. The old admin
+    /// loses its privileges immediately.
+    pub fn accept_admin(env: Env) -> Result<(), ReputationError> {
+        let old_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(ReputationError::NotInitialized)?;
+        let new_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(ReputationError::NoPendingAdmin)?;
+        new_admin.require_auth();
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        Self::extend_instance(&env);
+
+        AdminTransferAccepted {
+            old_admin,
+            new_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Cancel a pending admin transfer. Current admin only.
+    pub fn cancel_admin_transfer(env: Env) -> Result<(), ReputationError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(ReputationError::NotInitialized)?;
+        admin.require_auth();
+        let pending_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(ReputationError::NoPendingAdmin)?;
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        Self::extend_instance(&env);
+
+        AdminTransferCancelled {
+            admin,
+            pending_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Stop new ratings. Admin only. Reads keep working while paused.
+    pub fn pause(env: Env) -> Result<(), ReputationError> {
+        let admin = Self::require_admin(&env)?;
+        env.storage().instance().set(&DataKey::Paused, &true);
+        Self::extend_instance(&env);
+
+        Paused { admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Resume ratings. Admin only.
+    pub fn unpause(env: Env) -> Result<(), ReputationError> {
+        let admin = Self::require_admin(&env)?;
+        env.storage().instance().set(&DataKey::Paused, &false);
+        Self::extend_instance(&env);
+
+        Unpaused { admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Whether ratings are paused (view).
+    pub fn is_paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
+    /// Upgrade the contract to a new WASM binary. Admin only.
+    ///
+    /// `new_wasm_hash` must be the hash of bytecode already installed on the
+    /// network. The contract address and all storage are kept, so the new code
+    /// must keep the `DataKey` layout. It takes effect from the next
+    /// invocation. To roll back, call this again with the previous hash.
+    pub fn set_code(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), ReputationError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(ReputationError::NotInitialized)?;
+        admin.require_auth();
+        env.deployer()
+            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash.clone()));
+        Self::extend_instance(&env);
+
+        CodeUpdated {
+            admin,
+            new_wasm_hash,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Read the configured admin address (view).
+    pub fn get_admin(env: Env) -> Result<Address, ReputationError> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(ReputationError::NotInitialized)
+    }
+
+    /// Read the trusted escrow contract (view).
+    pub fn escrow_contract(env: Env) -> Result<Address, ReputationError> {
+        env.storage()
+            .instance()
+            .get(&DataKey::EscrowContract)
+            .ok_or(ReputationError::NotInitialized)
+    }
+
+    /// Read any queued escrow-contract rotation (view).
+    pub fn pending_escrow_contract(env: Env) -> Option<PendingEscrowContract> {
+        env.storage()
+            .instance()
+            .get(&DataKey::PendingEscrowContract)
     }
 
     /// Submit a rating after a job completes.
@@ -191,6 +550,7 @@ impl ReputationContract {
         escrow_id: u64,
         score: u32,
     ) -> Result<(), ReputationError> {
+        Self::require_not_paused(&env)?;
         rater.require_auth();
 
         if !(1..=5).contains(&score) {
@@ -230,6 +590,39 @@ impl ReputationContract {
             return Err(ReputationError::AlreadyRated);
         }
 
+        // Everything that can fail is computed before any state is written, so
+        // a rejected rating leaves the rating and aggregate storage untouched.
+        // A rating whose weight normalizes to zero would be stored but never
+        // counted, so it is rejected instead (#475). The aggregate uses checked
+        // math: overflow is an error, never a silent clamp (#474).
+        let counted_key = DataKey::RatingCounted(ratee.clone(), rater.clone(), escrow_id);
+        let already_counted = env.storage().persistent().has(&counted_key);
+        let new_aggregate = if already_counted {
+            None
+        } else {
+            let weight = Self::normalized_weight(&env, &escrow.token, escrow.total_amount)?;
+            if weight == 0 {
+                return Err(ReputationError::ZeroWeight);
+            }
+            let mut aggregate = Self::get_aggregate(env.clone(), ratee.clone());
+            let weighted_score = (score as u64)
+                .checked_mul(weight)
+                .ok_or(ReputationError::Overflow)?;
+            aggregate.total_score = aggregate
+                .total_score
+                .checked_add(weighted_score)
+                .ok_or(ReputationError::Overflow)?;
+            aggregate.weight = aggregate
+                .weight
+                .checked_add(weight)
+                .ok_or(ReputationError::Overflow)?;
+            aggregate.count = aggregate
+                .count
+                .checked_add(1)
+                .ok_or(ReputationError::Overflow)?;
+            Some(aggregate)
+        };
+
         let rating = Rating {
             rater: rater.clone(),
             ratee: ratee.clone(),
@@ -250,21 +643,17 @@ impl ReputationContract {
         // rating, weighted by its amount. The escrow was
         // already read above to verify completion, so this costs no extra
         // cross-contract call and keeps `get_aggregate` a single storage read.
-        let counted_key = DataKey::RatingCounted(ratee.clone(), rater.clone(), escrow_id);
-        if !env.storage().persistent().has(&counted_key) {
-            let weight = Self::normalized_weight(&env, &escrow.token, escrow.total_amount)?;
-            if weight > 0 {
+        match new_aggregate {
+            None => {
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&counted_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+            }
+            Some(aggregate) => {
                 env.storage().persistent().set(&counted_key, &escrow_id);
                 env.storage()
                     .persistent()
                     .extend_ttl(&counted_key, TTL_THRESHOLD, TTL_EXTEND_TO);
-
-                let mut aggregate = Self::get_aggregate(env.clone(), ratee.clone());
-                aggregate.total_score = aggregate
-                    .total_score
-                    .saturating_add((score as u64).saturating_mul(weight));
-                aggregate.weight = aggregate.weight.saturating_add(weight);
-                aggregate.count = aggregate.count.saturating_add(1);
 
                 let aggregate_key = DataKey::Aggregate(ratee.clone());
                 env.storage().persistent().set(&aggregate_key, &aggregate);
@@ -315,11 +704,37 @@ impl ReputationContract {
     }
 
     /// Read a single rating (view).
+    ///
+    /// Refreshes the rating's TTL (and its `RatingCounted` marker's) when it
+    /// exists, so a frequently read rating does not silently archive, and
+    /// returns `NotFound` without touching TTL for a missing or
+    /// already-archived entry.
     pub fn get_rating(env: Env, rater: Address, escrow_id: u64) -> Result<Rating, ReputationError> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Rating(rater, escrow_id))
-            .ok_or(ReputationError::NotFound)
+        let key = DataKey::Rating(rater, escrow_id);
+        let rating: Option<Rating> = env.storage().persistent().get(&key);
+        match rating {
+            Some(rating) => {
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+                // Keep the counted marker alive with its rating, so an archived
+                // marker cannot make the same rating look uncounted (#473).
+                let counted_key = DataKey::RatingCounted(
+                    rating.ratee.clone(),
+                    rating.rater.clone(),
+                    rating.escrow_id,
+                );
+                if env.storage().persistent().has(&counted_key) {
+                    env.storage().persistent().extend_ttl(
+                        &counted_key,
+                        TTL_THRESHOLD,
+                        TTL_EXTEND_TO,
+                    );
+                }
+                Ok(rating)
+            }
+            None => Err(ReputationError::NotFound),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -332,9 +747,9 @@ impl ReputationContract {
     /// Raw base units are not comparable across tokens (10 USDC is 10^8, ten
     /// 18-decimal tokens are 10^19) and overflow `u64` for 18-decimal jobs of
     /// ~18 tokens or more. Tokens with more than 7 decimals are divided down
-    /// (sub-10^-7 dust truncates, and a job that truncates to zero weight is
-    /// stored but not counted); tokens with fewer are scaled up. A non-positive
-    /// amount weighs zero without touching the token.
+    /// (sub-10^-7 dust truncates, and `submit` rejects a job that truncates to
+    /// zero weight with `ZeroWeight`); tokens with fewer are scaled up. A
+    /// non-positive amount weighs zero without touching the token.
     fn normalized_weight(env: &Env, token: &Address, amount: i128) -> Result<u64, ReputationError> {
         if amount <= 0 {
             return Ok(0);
@@ -360,6 +775,49 @@ impl ReputationContract {
         normalized.try_into().map_err(|_| ReputationError::Overflow)
     }
 
+    fn require_not_paused(env: &Env) -> Result<(), ReputationError> {
+        if env
+            .storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+        {
+            return Err(ReputationError::Paused);
+        }
+        Ok(())
+    }
+
+    fn require_admin(env: &Env) -> Result<Address, ReputationError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(ReputationError::NotInitialized)?;
+        admin.require_auth();
+        Ok(admin)
+    }
+
+    fn validate_escrow_contract(
+        env: &Env,
+        admin: &Address,
+        escrow_contract: &Address,
+    ) -> Result<(), ReputationError> {
+        if escrow_contract == admin || *escrow_contract == env.current_contract_address() {
+            return Err(ReputationError::InvalidEscrowContract);
+        }
+        let strkey = escrow_contract.to_string();
+        if strkey.len() != STRKEY_LEN {
+            return Err(ReputationError::InvalidEscrowContract);
+        }
+        let mut buf = [0u8; STRKEY_LEN as usize];
+        strkey.copy_into_slice(&mut buf);
+        // Only contract strkeys start with 'C'.
+        if buf[0] != b'C' || *escrow_contract == Address::from_str(env, ZERO_CONTRACT_STRKEY) {
+            return Err(ReputationError::InvalidEscrowContract);
+        }
+        Ok(())
+    }
+
     fn extend_instance(env: &Env) {
         env.storage()
             .instance()
@@ -369,3 +827,9 @@ impl ReputationContract {
 
 #[cfg(test)]
 mod test;
+
+#[cfg(test)]
+mod rotation_test;
+
+#[cfg(test)]
+mod pause_test;

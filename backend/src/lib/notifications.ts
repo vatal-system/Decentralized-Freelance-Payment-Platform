@@ -134,6 +134,7 @@ export interface NotificationUser {
   notifyOnRefund?: boolean;
   notifyOnProposal?: boolean;
   notifyOnAssignment?: boolean;
+  notifyOnCancellation?: boolean;
 }
 
 export interface NotificationProposal {
@@ -357,5 +358,158 @@ export async function notifyJobAssigned(
     });
   } catch (err) {
     console.error(`[notifications] Failed to send job assignment email to ${freelancer.email}:`, err);
+  }
+}
+
+/**
+ * Dispatches an email notification to applicants whose pending proposals were
+ * withdrawn because the client cancelled the job (issue #443).
+ * Only sends to applicants with an email set and `notifyOnCancellation: true`.
+ */
+export async function notifyJobCancelled(
+  job: NotificationJob,
+  applicants: NotificationUser | NotificationUser[],
+  details?: { reason?: string },
+): Promise<void> {
+  const provider = getEmailProvider();
+  const list = Array.isArray(applicants) ? applicants : [applicants];
+  const recipients = list.filter(
+    (u): u is NotificationUser => Boolean(u && u.email && u.notifyOnCancellation),
+  );
+  if (recipients.length === 0) return;
+
+  const maskedTitle = maskAddresses(job.title);
+  const maskedReason = details?.reason ? maskAddresses(details.reason) : "";
+  const maskedClient = job.client
+    ? maskAddresses(
+        job.client.displayName
+          ? `${job.client.displayName} (${shortAddress(job.client.stellarAddress)})`
+          : shortAddress(job.client.stellarAddress),
+      )
+    : "The client";
+
+  for (const applicant of recipients) {
+    const text = [
+      `Hello,`,
+      ``,
+      `The job "${maskedTitle}" has been cancelled by ${maskedClient}.`,
+      `Your pending proposal was withdrawn.`,
+      maskedReason ? `Reason: ${maskedReason}` : "",
+      ``,
+      `Please visit the platform to browse other open jobs.`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    try {
+      await provider.sendEmail({
+        to: applicant.email!,
+        subject: maskAddresses(`[Notification] Job Cancelled: ${job.title}`),
+        text,
+      });
+    } catch (err) {
+      console.error(`[notifications] Failed to send job cancelled email to ${applicant.email}:`, err);
+    }
+  }
+}
+
+export interface ArbitratorAssignmentInput {
+  disputeId: string;
+  jobId: string;
+  jobTitle: string;
+  escrowId: string | number | bigint | null;
+  reason?: string;
+  panel: string[];
+  db: {
+    user: {
+      findMany(args: {
+        where: { stellarAddress: { in: string[] } };
+        select: { id: true; stellarAddress: true; email: true; notifyOnDispute: true };
+      }): Promise<
+        Array<{
+          id: string;
+          stellarAddress: string;
+          email: string | null;
+          notifyOnDispute: boolean;
+        }>
+      >;
+    };
+    notification: {
+      upsert(args: {
+        where: { dedupeKey: string };
+        create: {
+          userId: string;
+          jobId: string;
+          type: "DISPUTED";
+          title: string;
+          message: string;
+          dedupeKey: string;
+        };
+        update: Record<string, never>;
+      }): Promise<unknown>;
+    };
+  };
+}
+
+/**
+ * Notifies active arbitrator panel members (in-app + email when opted in)
+ * when a dispute is raised/synced, deduplicated per (disputeId, userId) (#528).
+ */
+export async function notifyArbitratorDisputeAssigned(
+  input: ArbitratorAssignmentInput,
+): Promise<void> {
+  const addresses = [...new Set(input.panel.filter(Boolean))];
+  if (addresses.length === 0) return;
+
+  const users = await input.db.user.findMany({
+    where: { stellarAddress: { in: addresses } },
+    select: { id: true, stellarAddress: true, email: true, notifyOnDispute: true },
+  });
+  if (users.length === 0) return;
+
+  const maskedTitle = maskAddresses(input.jobTitle);
+  const maskedReason = input.reason ? maskAddresses(input.reason) : "";
+  const escrowLabel = input.escrowId !== null ? `Escrow #${String(input.escrowId)}` : "Escrow";
+  const message = maskedReason
+    ? `${escrowLabel} ("${maskedTitle}") has an open dispute awaiting panel review: ${maskedReason}`
+    : `${escrowLabel} ("${maskedTitle}") has an open dispute awaiting panel review.`;
+
+  const provider = getEmailProvider();
+  for (const user of users) {
+    const dedupeKey = `arbitrator-dispute:${input.disputeId}:${user.id}`;
+    try {
+      await input.db.notification.upsert({
+        where: { dedupeKey },
+        create: {
+          userId: user.id,
+          jobId: input.jobId,
+          type: "DISPUTED",
+          title: "Dispute assigned for arbitration",
+          message,
+          dedupeKey,
+        },
+        update: {},
+      });
+    } catch (err) {
+      console.error(`[notifications] Failed to create arbitrator notification for ${user.id}:`, err);
+    }
+
+    if (user.email && user.notifyOnDispute) {
+      try {
+        await provider.sendEmail({
+          to: user.email,
+          subject: `[Action Required] Dispute Assigned: ${maskedTitle}`,
+          text: [
+            "Hello,",
+            "",
+            message,
+            "",
+            `Open the Arbitrator Queue or visit /jobs/${input.jobId} to review evidence and cast your vote.`,
+          ].join("\n"),
+        });
+      } catch (err) {
+        console.error(`[notifications] Failed to email arbitrator ${user.email}:`, err);
+      }
+    }
   }
 }

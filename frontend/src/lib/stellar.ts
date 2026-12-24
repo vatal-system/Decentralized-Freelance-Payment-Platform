@@ -22,39 +22,36 @@ import {
   Account,
   BASE_FEE,
   Contract,
-  Networks,
-  SorobanRpc,
+  rpc as SorobanRpc,
   TransactionBuilder,
   scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
-import { fromBaseUnits, toBaseUnits } from "./assets";
-import { ContractReadError, asReadError, classifyReadFailure, friendlyError, type ContractErrorContract } from "./errors";
+import { formatAmount, getAsset, toBaseUnits, type AssetCode } from "./assets";
+import { getFrontendConfig, NETWORK_CONFIG, type NetworkName } from "./config";
+import {
+  ContractReadError,
+  SubmissionError,
+  asReadError,
+  classifyReadFailure,
+  friendlyError,
+  type ContractErrorContract,
+} from "./errors";
 
 // ---------------------------------------------------------------------------
-// Network config
+// Network config (validated via lib/config.ts, issue #543)
 // ---------------------------------------------------------------------------
 
-export type NetworkName = "testnet" | "mainnet";
+export type { NetworkName };
 
-const NETWORK_CONFIG = {
-  testnet: {
-    networkPassphrase: Networks.TESTNET,
-    rpcUrl: "https://soroban-testnet.stellar.org",
-    horizonUrl: "https://horizon-testnet.stellar.org",
-  },
-  mainnet: {
-    networkPassphrase: Networks.PUBLIC,
-    rpcUrl: "https://soroban-mainnet.stellar.org",
-    horizonUrl: "https://horizon.stellar.org",
-  },
-} as const;
+const runtimeConfig = getFrontendConfig();
 
-export const ACTIVE_NETWORK: NetworkName =
-  (import.meta.env.VITE_NETWORK as NetworkName) ?? "testnet";
+export const ACTIVE_NETWORK: NetworkName = runtimeConfig.network;
 
-export const { networkPassphrase, rpcUrl, horizonUrl } =
-  NETWORK_CONFIG[ACTIVE_NETWORK];
+const baseNetworkConfig = NETWORK_CONFIG[ACTIVE_NETWORK];
+export const networkPassphrase = baseNetworkConfig.networkPassphrase;
+export const rpcUrl = import.meta.env.VITE_SOROBAN_RPC_URL || baseNetworkConfig.rpcUrl;
+export const horizonUrl = import.meta.env.VITE_HORIZON_URL || baseNetworkConfig.horizonUrl;
 
 /** stellar.expert uses `public` (not `mainnet`) in its explorer paths. */
 const EXPLORER_HOST: Record<NetworkName, string> = {
@@ -75,14 +72,16 @@ export const explorerContractUrl = (contractId: string): string =>
 // ---------------------------------------------------------------------------
 
 export const CONTRACT_ADDRESSES = {
-  escrow: import.meta.env.VITE_ESCROW_CONTRACT_ID ?? "",
-  dispute: import.meta.env.VITE_DISPUTE_CONTRACT_ID ?? "",
-  reputation: import.meta.env.VITE_REPUTATION_CONTRACT_ID ?? "",
+  escrow: runtimeConfig.contracts.escrow,
+  dispute: runtimeConfig.contracts.dispute,
+  reputation: runtimeConfig.contracts.reputation,
   /** USDC issued by Circle on Stellar */
-  usdc: import.meta.env.VITE_USDC_CONTRACT_ID ?? "",
+  usdc: runtimeConfig.contracts.usdc,
 } as const;
 
-export const server = new SorobanRpc.Server(rpcUrl, { allowHttp: false });
+export const server = new SorobanRpc.Server(rpcUrl, {
+  allowHttp: rpcUrl.startsWith("http://"),
+});
 
 // ---------------------------------------------------------------------------
 // Read-only simulation source
@@ -130,19 +129,37 @@ export {
 export type { MilestoneArg as MilestoneInput } from "./sdk/types";
 
 // ---------------------------------------------------------------------------
-// Stroop conversion
+// Base-unit conversion
 //
-// On-chain amounts are integer stroops at 7 decimal places. The arithmetic —
-// including the exact rounding a float would otherwise lose — lives in
-// `lib/assets.ts`; these are the stroop-named spelling of the same functions
-// and delegate to it so the two copies cannot drift (see issue #45).
+// On-chain amounts are integer base units whose scale is defined by the asset's
+// canonical metadata (see `lib/assets.ts`). Conversion is strict: decimal
+// strings are parsed exactly, extra fractional digits are rejected rather than
+// truncated, and JS `Number` float arithmetic is never used for ScVal values.
 // ---------------------------------------------------------------------------
 
-/** Stroops per whole unit, i.e. the 7 decimals every entry in `ASSETS` uses. */
-const STROOP_DECIMALS = 7;
+/** Default asset used by the stroop-named helpers below. */
+const DEFAULT_STROOP_ASSET: AssetCode = "USDC";
 
-export const toStroops = (units: number) => toBaseUnits(units, STROOP_DECIMALS);
-export const fromStroops = (stroops: bigint) => fromBaseUnits(stroops, STROOP_DECIMALS);
+/**
+ * Convert a decimal amount (string or bigint base units) to integer base units
+ * for `asset`. Throws a descriptive error on invalid input instead of silently
+ * truncating or rounding.
+ */
+export const toStroops = (
+  units: string | bigint,
+  asset: AssetCode = DEFAULT_STROOP_ASSET,
+): bigint => {
+  if (typeof units === "bigint") return units;
+  return toBaseUnits(units, getAsset(asset).decimals);
+};
+
+/**
+ * Convert integer base units back to a canonical decimal string for `asset`.
+ */
+export const fromStroops = (
+  baseUnits: bigint,
+  asset: AssetCode = DEFAULT_STROOP_ASSET,
+): string => formatAmount(baseUnits, getAsset(asset).decimals);
 
 // ---------------------------------------------------------------------------
 // Transaction pipeline
@@ -262,38 +279,218 @@ export async function readContract<T>(
   return result as T;
 }
 
-/** Poll until the transaction is included in a ledger. */
+export interface PollTransactionOptions {
+  /** Multiplier applied after each NOT_FOUND/RPC retry (default 2). */
+  backoffFactor?: number;
+  /** Upper bound for the per-attempt wait (default `delayMs * 8`). */
+  maxDelayMs?: number;
+  /** Overall deadline in milliseconds; throws a timeout once exceeded. */
+  timeoutMs?: number;
+  /** Cancels in-flight waits and stops polling (component unmount). */
+  signal?: AbortSignal;
+}
+
+function abortError(): Error {
+  const error = new Error("Transaction polling cancelled");
+  error.name = "AbortError";
+  return error;
+}
+
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortError());
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      reject(abortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Poll until the transaction is included in a ledger.
+ *
+ * Waits grow exponentially (bounded by `maxDelayMs`), RPC exceptions are
+ * retried until the attempt/time budget runs out and surfaced as classified
+ * errors, and an AbortSignal cancels pending timer waits (so unmounting does
+ * not leak timers). A missing ledger entry after the budget throws a
+ * retryable `poll-timeout` SubmissionError.
+ */
 export async function pollTransaction(
   hash: string,
   attempts = 15,
   delayMs = 1500,
+  options: PollTransactionOptions = {},
 ): Promise<SorobanRpc.Api.GetTransactionResponse> {
+  const {
+    backoffFactor = 2,
+    maxDelayMs = Math.max(delayMs, delayMs * 8),
+    timeoutMs,
+    signal,
+  } = options;
+  const deadline = timeoutMs !== undefined ? Date.now() + timeoutMs : null;
+  let currentDelay = delayMs;
+  let lastError: unknown = null;
+
   for (let i = 0; i < attempts; i++) {
-    const res = await server.getTransaction(hash);
-    if (res.status !== SorobanRpc.Api.GetTransactionStatus.NOT_FOUND) {
-      return res;
+    if (signal?.aborted) throw abortError();
+    if (deadline !== null && Date.now() >= deadline) {
+      throw new SubmissionError(
+        "poll-timeout",
+        `Transaction ${hash} was not confirmed before the timeout.`,
+        { hash, retryable: true },
+      );
     }
-    await new Promise((r) => setTimeout(r, delayMs));
+    try {
+      const res = await server.getTransaction(hash);
+      if (signal?.aborted) throw abortError();
+      if (res.status !== SorobanRpc.Api.GetTransactionStatus.NOT_FOUND) {
+        return res;
+      }
+    } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") throw error;
+      lastError = error;
+    }
+
+    if (i === attempts - 1) break;
+    let waitMs = Math.min(currentDelay, maxDelayMs);
+    if (deadline !== null) {
+      waitMs = Math.min(waitMs, Math.max(0, deadline - Date.now()));
+    }
+    await abortableDelay(waitMs, signal);
+    currentDelay = Math.min(
+      Math.max(1, Math.round(currentDelay * backoffFactor)),
+      maxDelayMs,
+    );
   }
-  throw new Error(`Transaction ${hash} not confirmed after ${attempts} attempts`);
+
+  if (lastError) {
+    const message = lastError instanceof Error ? lastError.message : String(lastError);
+    throw new SubmissionError(
+      "network",
+      `Transaction ${hash} status could not be confirmed: ${message}`,
+      { hash, retryable: true, cause: lastError },
+    );
+  }
+  throw new SubmissionError(
+    "poll-timeout",
+    `Transaction ${hash} not confirmed after ${attempts} attempts`,
+    { hash, retryable: true },
+  );
 }
 
 /**
- * Generate a SEP-0007 transaction signing URI (issue #312).
- * Scheme: web+stellar:tx?xdr=<url-encoded-xdr>
- * Enables mobile wallet signing fallback (e.g. LOBSTR, Solar).
+ * Extract the XDR transaction result code (e.g. `txSuccess`, `txFailed`,
+ * `txBadSeq`) from a parsed result or base64 result XDR.
  */
+export function transactionResultCode(result: unknown): string | null {
+  if (!result) return null;
+  try {
+    let decoded: unknown = result;
+    if (typeof result === "string") {
+      decoded = xdr.TransactionResult.fromXDR(result, "base64");
+    }
+    const holder = decoded as { result?: () => { switch?: () => { name?: string } } };
+    if (typeof holder?.result !== "function") return null;
+    const code = holder.result().switch?.().name;
+    return typeof code === "string" ? code : null;
+  } catch {
+    if (typeof result === "string") {
+      try {
+        const binary = atob(result);
+        if (binary.length >= 12) {
+          let switchValue = 0;
+          for (let i = 8; i < 12; i++) {
+            switchValue = (switchValue << 8) | binary.charCodeAt(i);
+          }
+          const names: Record<number, string> = {
+            1: "txFeeBumpInnerSuccess",
+            "-13": "txFeeBumpInnerFailed",
+            0: "txSuccess",
+            "-1": "txFailed",
+            "-2": "txTooEarly",
+            "-3": "txTooLate",
+            "-4": "txMissingOperation",
+            "-5": "txBadSeq",
+            "-6": "txBadAuth",
+            "-7": "txInsufficientBalance",
+            "-8": "txNoAccount",
+            "-9": "txInsufficientFee",
+            "-10": "txBadAuthExtra",
+            "-11": "txInternalError",
+            "-12": "txNotSupported",
+            "-14": "txBadSponsorship",
+            "-15": "txBadMinSeqAgeOrGap",
+            "-16": "txMalformed",
+            "-17": "txSorobanInvalid",
+          };
+          return names[switchValue] ?? null;
+        }
+      } catch {
+        // Not valid base64 result XDR.
+      }
+    }
+    return null;
+  }
+}
+
+/**
+ * Generate a SEP-0007 transaction signing URI.
+ *
+ * Scheme: `web+stellar:tx?xdr=...` with the account (`pubkey`), network
+ * (`network_passphrase`, defaulting to this app's active network) and optional
+ * callback/return/msg/origin metadata understood by SEP-0007 wallets.
+ *
+ * Compatibility: LOBSTR and Solar accept `xdr`, `pubkey`, `network_passphrase`
+ * and `callback`; `return_url` is included for wallets that support returning
+ * to the originating page. Wallets that ignore unknown query parameters still
+ * receive a valid `web+stellar:tx` request.
+ */
+export interface Sep0007Options {
+  /** Account the transaction should be signed for. */
+  pubkey?: string;
+  /** `url:...` callback the signing service can POST the signed XDR to. */
+  callback?: string;
+  /** Optional URL the wallet should return the user to. */
+  returnUrl?: string;
+  /** Network passphrase; defaults to the app's active network. */
+  networkPassphrase?: string;
+  /** Short message shown to the signer. */
+  msg?: string;
+  /** Origin domain of the requesting app. */
+  originDomain?: string;
+}
+
 export function generateSep0007Uri(
   xdrString: string,
-  options?: { pubkey?: string; callback?: string },
+  options: Sep0007Options = {},
 ): string {
   const params = new URLSearchParams();
   params.set("xdr", xdrString);
-  if (options?.pubkey) {
+  if (options.pubkey) {
     params.set("pubkey", options.pubkey);
   }
-  if (options?.callback) {
+  params.set("network_passphrase", options.networkPassphrase ?? networkPassphrase);
+  if (options.callback) {
     params.set("callback", options.callback);
+  }
+  if (options.returnUrl) {
+    params.set("return_url", options.returnUrl);
+  }
+  if (options.msg) {
+    params.set("msg", options.msg);
+  }
+  if (options.originDomain) {
+    params.set("origin_domain", options.originDomain);
   }
   return `web+stellar:tx?${params.toString()}`;
 }

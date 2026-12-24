@@ -14,7 +14,22 @@
  *   on every unread refresh. See the comment on the cache below.
  */
 
-export const API_BASE_URL = import.meta.env.VITE_API_URL ?? "http://localhost:3000";
+import { getFrontendConfig } from "./config";
+
+export const API_BASE_URL = getFrontendConfig().apiBaseUrl;
+
+import { instrumentedFetch } from "./webVitals";
+import {
+  ApiError,
+  apiErrorFromUnknown,
+  errorMessageFromPayload,
+  parseApiError,
+  type ApiErrorDetail,
+  type ApiErrorPayload,
+} from "./apiError";
+
+export { ApiError };
+export type { ApiErrorDetail, ApiErrorPayload };
 
 /**
  * How long a token from `authenticate` is reused.
@@ -29,10 +44,82 @@ const tokenCache = new Map<string, { token: string; expiresAt: number }>();
 /** In-flight challenges, so two components mounting together share one prompt. */
 const pendingAuth = new Map<string, Promise<string>>();
 
+/** sessionStorage key prefix shared with NotificationsBell and other consumers. */
+const TOKEN_KEY_PREFIX = "auth_token_";
+/** Bumped whenever auth state is cleared so an in-flight challenge cannot restore it. */
+let authEpoch = 0;
+
+export function authTokenStorageKey(address: string): string {
+  return `${TOKEN_KEY_PREFIX}${address}`;
+}
+
+function readStoredToken(address: string): string | null {
+  try {
+    return globalThis.sessionStorage?.getItem(authTokenStorageKey(address)) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredToken(address: string, token: string): void {
+  try {
+    globalThis.sessionStorage?.setItem(authTokenStorageKey(address), token);
+  } catch {
+    // Ignore storage quota or access errors.
+  }
+}
+
+function removeStoredTokens(address?: string): void {
+  try {
+    const storage = globalThis.sessionStorage;
+    if (!storage) return;
+    if (address !== undefined) {
+      storage.removeItem(authTokenStorageKey(address));
+      return;
+    }
+    const keys: string[] = [];
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i);
+      if (key?.startsWith(TOKEN_KEY_PREFIX)) keys.push(key);
+    }
+    for (const key of keys) storage.removeItem(key);
+  } catch {
+    // Ignore storage access errors.
+  }
+}
+
+/**
+ * Return the cached bearer token for an address, checking both the in-memory
+ * cache and the shared sessionStorage key (used by NotificationsBell).
+ */
+export function getCachedAuthToken(address: string): string | null {
+  const cached = tokenCache.get(address);
+  if (cached) {
+    if (cached.expiresAt > Date.now()) return cached.token;
+    tokenCache.delete(address);
+    removeStoredTokens(address);
+    return null;
+  }
+  const stored = readStoredToken(address);
+  if (stored) {
+    tokenCache.set(address, { token: stored, expiresAt: Date.now() + TOKEN_TTL_MS });
+    return stored;
+  }
+  return null;
+}
+
 /** Drop a cached token (all addresses when called with none). */
 export function clearAuthToken(address?: string): void {
-  if (address === undefined) tokenCache.clear();
-  else tokenCache.delete(address);
+  authEpoch += 1;
+  if (address === undefined) {
+    tokenCache.clear();
+    pendingAuth.clear();
+    removeStoredTokens();
+  } else {
+    tokenCache.delete(address);
+    pendingAuth.delete(address);
+    removeStoredTokens(address);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -55,6 +142,9 @@ export interface SessionExpiredRequest {
   reject: (error: Error) => void;
 }
 
+/** How long concurrent 401 callers wait for re-authentication before giving up. */
+export const SESSION_RECOVERY_TIMEOUT_MS = 2 * 60 * 1000;
+
 /** A pending 401 that is waiting on the user to re-authenticate. */
 interface PendingSessionRequest {
   request: SessionExpiredRequest;
@@ -62,8 +152,16 @@ interface PendingSessionRequest {
   reject: (error: Error) => void;
 }
 
-/** The single in-flight 401 awaiting re-auth; concurrent 401s share one prompt. */
-let pendingSession: PendingSessionRequest | null = null;
+/**
+ * One in-flight recovery shared by every concurrent 401. Each caller keeps its
+ * own retry/reject closures so a single re-auth settles all of them.
+ */
+interface PendingSession {
+  requests: PendingSessionRequest[];
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+let pendingSession: PendingSession | null = null;
 /** Subscribers notified when a 401 needs re-authentication. */
 const sessionExpiredListeners = new Set<(request: SessionExpiredRequest) => void>();
 
@@ -82,32 +180,122 @@ export function onSessionExpired(
   };
 }
 
-/**
- * Resolve the pending 401 with a fresh token: the original request is retried
- * and its result flows back to the caller that awaited it.
- */
-export async function resolveSessionExpired(token: string): Promise<void> {
-  const pending = pendingSession;
-  if (!pending) return;
-  pendingSession = null;
-  try {
-    pending.resolve(await pending.request.retry(token));
-  } catch (error) {
-    pending.reject(error instanceof Error ? error : new Error(String(error)));
+function finishSession(session: PendingSession): void {
+  if (session.timer !== null) {
+    clearTimeout(session.timer);
+    session.timer = null;
   }
+  if (pendingSession === session) pendingSession = null;
+}
+
+function rejectSession(session: PendingSession, reason: string): void {
+  finishSession(session);
+  const error = new Error(reason);
+  for (const pending of session.requests) pending.reject(error);
 }
 
 /**
- * Abandon the pending 401 (the user dismissed the modal). The original request
- * rejects so callers see a normal failure instead of hanging forever.
+ * Resolve the pending 401s with a fresh token: every original request is
+ * retried once with the new token and its own result flows back to its caller.
+ */
+export async function resolveSessionExpired(token: string): Promise<void> {
+  const session = pendingSession;
+  if (!session) return;
+  finishSession(session);
+  await Promise.all(
+    session.requests.map(async (pending) => {
+      try {
+        pending.resolve(await pending.request.retry(token));
+      } catch (error) {
+        pending.reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    }),
+  );
+}
+
+/**
+ * Abandon every pending 401 (the user dismissed the modal or signed out). All
+ * original requests reject so callers see a normal failure instead of hanging.
  */
 export function rejectSessionExpired(
   reason = "Session expired; please reconnect your wallet.",
 ): void {
-  const pending = pendingSession;
-  if (!pending) return;
-  pendingSession = null;
-  pending.reject(new Error(reason));
+  if (!pendingSession) return;
+  rejectSession(pendingSession, reason);
+}
+
+function withBearer(headers: HeadersInit | undefined, token: string): HeadersInit {
+  if (headers instanceof Headers) {
+    const copy = new Headers(headers);
+    copy.set("Authorization", `Bearer ${token}`);
+    return copy;
+  }
+  if (Array.isArray(headers)) {
+    const entries = headers.filter(([key]) => key.toLowerCase() !== "authorization");
+    entries.push(["Authorization", `Bearer ${token}`]);
+    return entries;
+  }
+  return {
+    ...((headers as Record<string, string> | undefined) ?? {}),
+    Authorization: `Bearer ${token}`,
+  };
+}
+
+/** Fetch wrapper that turns network/timeout/abort failures into ApiError. */
+async function apiFetch(url: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await instrumentedFetch(url, init);
+  } catch (error) {
+    throw apiErrorFromUnknown(error);
+  }
+}
+
+/** Authenticated fetch wrapper: 401 recovery plus ApiError normalization. */
+async function apiFetchWithAuth(
+  address: string | undefined,
+  url: string,
+  init: RequestInit,
+  token?: string,
+): Promise<Response> {
+  try {
+    return await fetchWithAuth(address, url, init, token);
+  } catch (error) {
+    throw apiErrorFromUnknown(error);
+  }
+}
+
+function headerBearerToken(headers: HeadersInit | undefined): string | undefined {
+  if (!headers) return undefined;
+  let value: string | null = null;
+  if (headers instanceof Headers) {
+    value = headers.get("Authorization");
+  } else if (Array.isArray(headers)) {
+    const entry = headers.find(([key]) => key.toLowerCase() === "authorization");
+    value = entry?.[1] ?? null;
+  } else {
+    const record = headers as Record<string, string>;
+    const key = Object.keys(record).find((k) => k.toLowerCase() === "authorization");
+    value = key ? record[key] : null;
+  }
+  const match = value ? /^Bearer\s+(.+)$/i.exec(value.trim()) : null;
+  return match?.[1];
+}
+
+/** Read the `sub` claim from a JWT without verifying it (used only for cache scoping). */
+function addressFromJwt(token: string): string | undefined {
+  try {
+    const segment = token.split(".")[1];
+    if (!segment) return undefined;
+    const base64 = segment.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, "=");
+    const decoded = atob(padded);
+    const payload = JSON.parse(decoded) as { sub?: unknown };
+    return typeof payload.sub === "string" && payload.sub.length > 0
+      ? payload.sub
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -115,8 +303,11 @@ export function rejectSessionExpired(
  * re-authenticate, and then retries it with the fresh token.
  *
  * `address` is the wallet whose cached token should be dropped on 401. When it
- * is omitted the whole cache is cleared, which is safe because a 401 means the
- * presented token is no longer accepted.
+ * is omitted it is derived from the presented bearer token's JWT `sub` claim so
+ * a 401 clears only the rejected session; only an unidentifiable token falls
+ * back to clearing the whole cache. Concurrent 401s all join one pending
+ * session and are settled together; the retried request is a raw fetch so a
+ * repeated 401 surfaces to its caller instead of starting an infinite loop.
  */
 async function fetchWithAuth(
   address: string | undefined,
@@ -124,81 +315,62 @@ async function fetchWithAuth(
   init: RequestInit,
   _token?: string,
 ): Promise<Response> {
-  const res = await fetch(url, init);
+  const res = await apiFetch(url, init);
   if (res.status !== 401) return res;
 
-  clearAuthToken(address);
+  const presentedToken = _token ?? headerBearerToken(init.headers);
+  const rejectedAddress = address ?? (presentedToken ? addressFromJwt(presentedToken) : undefined);
+  clearAuthToken(rejectedAddress);
 
   if (sessionExpiredListeners.size === 0) {
     return res;
   }
 
-  // A second 401 while the modal is already open joins the existing prompt.
-  if (pendingSession) {
-    return new Promise<Response>((resolve, reject) => {
-      pendingSession!.request = {
-        url,
-        retry: async (freshToken) => {
-          const retried = await fetch(url, {
-            ...init,
-            headers: { ...(init.headers as Record<string, string>), Authorization: `Bearer ${freshToken}` },
-          });
-          return retried;
-        },
-        reject,
-      };
-      pendingSession!.resolve = resolve as (value: unknown) => void;
+  const retry = async (freshToken: string) =>
+    apiFetch(url, {
+      ...init,
+      headers: withBearer(init.headers, freshToken),
     });
-  }
 
   return new Promise<Response>((resolve, reject) => {
-    const request: SessionExpiredRequest = {
-      url,
-      retry: async (freshToken) => {
-        const retried = await fetch(url, {
-          ...init,
-          headers: { ...(init.headers as Record<string, string>), Authorization: `Bearer ${freshToken}` },
-        });
-        return retried;
-      },
+    const request: SessionExpiredRequest = { url, retry, reject };
+    const entry: PendingSessionRequest = {
+      request,
+      resolve: resolve as (value: unknown) => void,
       reject,
     };
-    pendingSession = { request, resolve: resolve as (value: unknown) => void, reject };
-    for (const listener of sessionExpiredListeners) listener(request);
+
+    if (pendingSession) {
+      // Join the in-flight prompt instead of overwriting the first caller.
+      pendingSession.requests.push(entry);
+      return;
+    }
+
+    const session: PendingSession = { requests: [entry], timer: null };
+    session.timer = setTimeout(() => {
+      if (pendingSession === session) {
+        rejectSession(
+          session,
+          "Session recovery timed out; please reconnect your wallet.",
+        );
+      }
+    }, SESSION_RECOVERY_TIMEOUT_MS);
+    pendingSession = session;
+
+    for (const listener of sessionExpiredListeners) {
+      try {
+        listener(request);
+      } catch {
+        // A broken listener must not prevent the remaining subscribers from being
+        // notified; the pending request still resolves/rejects via the session.
+      }
+    }
   });
-}
-
-export interface ApiErrorDetail {
-  field: string;
-  issue: string;
-}
-
-export interface ApiErrorPayload {
-  code?: string;
-  message?: string;
-  details?: ApiErrorDetail[];
 }
 
 /** Extracts a user-facing error message from standardized error envelopes or legacy errors. */
 export function extractErrorMessage(errorData: unknown, fallback: string): string {
-  if (!errorData || typeof errorData !== "object") return fallback;
-  const anyData = errorData as Record<string, unknown>;
-  const err = anyData.error ?? anyData.message;
-  if (typeof err === "string" && err.trim().length > 0) return err;
-  if (typeof err === "object" && err !== null) {
-    const errorObj = err as ApiErrorPayload;
-    if (typeof errorObj.message === "string" && errorObj.message.trim().length > 0) {
-      if (Array.isArray(errorObj.details) && errorObj.details.length > 0) {
-        const issues = errorObj.details
-          .map((d) => (d.field ? `${d.field}: ${d.issue}` : d.issue))
-          .filter(Boolean)
-          .join(", ");
-        if (issues) return `${errorObj.message}: ${issues}`;
-      }
-      return errorObj.message;
-    }
-  }
-  return fallback;
+  return errorMessageFromPayload(errorData, fallback);
 }
 
 export interface JobListQuery {
@@ -209,23 +381,43 @@ export interface JobListQuery {
   tag?: string;
   /** Filter by community / grant verification status (issue #314). */
   isVerified?: boolean;
+  /** Payment asset symbol, e.g. `USDC` or `XLM` (issue #454). */
+  asset?: string;
+  /** Inclusive lower bound for job creation date (ISO date or timestamp). */
+  createdAfter?: string;
+  /** Inclusive upper bound for job creation date (ISO date or timestamp). */
+  createdBefore?: string;
   /** Keyword search across title + description (issue #62). */
   q?: string;
   /** `newest` | `oldest` | `amount_desc` | `amount_asc` (issue #62). */
   sort?: string;
+  /** Field-based sorting (issue #265/#454). */
+  sortBy?: string;
+  /** Direction for `sortBy` (`asc` | `desc`). */
+  sortOrder?: string;
   page?: number;
   limit?: number;
+}
+
+function setTrimmedParam(params: URLSearchParams, key: string, value: string | undefined): void {
+  const trimmed = value?.trim();
+  if (trimmed) params.set(key, trimmed);
 }
 
 /** Build the `/api/jobs` query string, omitting empty filters. */
 export function buildJobsQuery(query: JobListQuery = {}): string {
   const params = new URLSearchParams();
-  if (query.status) params.set("status", query.status);
-  if (query.client) params.set("client", query.client);
-  if (query.freelancer) params.set("freelancer", query.freelancer);
-  if (query.q) params.set("q", query.q);
-  if (query.sort) params.set("sort", query.sort);
-  if (query.tag) params.set("tag", query.tag);
+  setTrimmedParam(params, "status", query.status);
+  setTrimmedParam(params, "client", query.client);
+  setTrimmedParam(params, "freelancer", query.freelancer);
+  setTrimmedParam(params, "q", query.q);
+  setTrimmedParam(params, "sort", query.sort);
+  setTrimmedParam(params, "tag", query.tag);
+  setTrimmedParam(params, "asset", query.asset);
+  setTrimmedParam(params, "createdAfter", query.createdAfter);
+  setTrimmedParam(params, "createdBefore", query.createdBefore);
+  setTrimmedParam(params, "sortBy", query.sortBy);
+  setTrimmedParam(params, "sortOrder", query.sortOrder);
   if (query.isVerified !== undefined) params.set("isVerified", String(query.isVerified));
   if (query.page !== undefined) params.set("page", String(query.page));
   if (query.limit !== undefined) params.set("limit", String(query.limit));
@@ -254,6 +446,12 @@ export interface ProposalApi {
 export interface DeliverableApi {
   id: string;
   milestoneId: string;
+  version?: number;
+  status?: "CURRENT" | "SUPERSEDED";
+  replacesId?: string | null;
+  replacedAt?: string | null;
+  replaces?: { id: string; version: number; fileName: string } | null;
+  replacedBy?: { id: string; version: number; fileName: string; createdAt: string } | null;
   fileName: string;
   fileUrl: string;
   fileSize?: number | null;
@@ -266,6 +464,19 @@ export interface DeliverableApi {
   };
 }
 
+export interface MilestoneChangeRequestApi {
+  id: string;
+  milestoneId: string;
+  requestedById: string;
+  reason: string;
+  deliverableId?: string | null;
+  status: "OPEN" | "RESUBMITTED" | "RESOLVED" | "CANCELLED";
+  resubmissionNote?: string | null;
+  resubmittedDeliverableId?: string | null;
+  resubmittedAt?: string | null;
+  createdAt: string;
+}
+
 export interface JobMilestoneApi {
   id?: string;
   index?: number;
@@ -273,11 +484,24 @@ export interface JobMilestoneApi {
   description?: string | null;
   status: string;
   deadline?: string | null;
+  submittedAt?: string | null;
+  submitTxHash?: string | null;
+  revisionRequestedAt?: string | null;
   releasedAt?: string | null;
   /** Amount released so far for partial releases (issue #175). */
   releasedAmount?: string | number;
+  /** Amount already paid to the freelancer before a reclaim or dispute split. */
+  preResolutionReleasedAmount?: string | null;
+  /** Explicit refund/reclaim flags when provided by the backend. */
+  refunded?: boolean | null;
+  reclaimed?: boolean | null;
+  /** Per-event settlement ledger rows distinguishing release vs reclaim (#527). */
+  releases?: Array<{ action: string; amountBaseUnits: string | number }>;
+  milestoneReleases?: Array<{ action: string; amountBaseUnits: string | number }>;
   /** Deliverable files a freelancer attached (issue #65). */
   deliverables?: DeliverableApi[];
+  /** Change requests recorded by the client (issue #532). */
+  changeRequests?: MilestoneChangeRequestApi[];
 }
 
 export interface JobApi {
@@ -292,11 +516,15 @@ export interface JobApi {
   /** Curated skill-tag slugs (see lib/tags.ts); issue #70. */
   tags?: string[];
   totalAmount: string | number;
-  /** Verified ecosystem or SCF grant badge metadata (issue #314). */
+  /** Verified ecosystem or SCF grant badge metadata (issue #314, #452). */
   isVerified?: boolean;
   verificationSource?: string | null;
+  /** Verifier identity and timestamp of the current verification state (#452). */
+  verifiedBy?: string | null;
+  verifiedAt?: string | null;
   /** ISO timestamp the off-chain record was created; used to order history. */
   createdAt?: string;
+  expiresAt?: string | null;
   client?: { stellarAddress: string; displayName?: string | null } | null;
   freelancer?: { stellarAddress: string } | null;
   /** Present on the list/detail responses; used by the activity summary (#73). */
@@ -307,13 +535,43 @@ export interface JobApi {
   disputes?: JobDisputeSummaryApi[];
 }
 
+export interface DisputeResolutionApi {
+  id: string;
+  disputeId: string;
+  contractDisputeId?: string | number | null;
+  txHash?: string | null;
+  ledger?: number | null;
+  clientShareBase: string;
+  freelancerShareBase: string;
+  clientShare: string | number;
+  freelancerShare: string | number;
+  priorReleasedBase: string;
+  resolvedByAddress?: string | null;
+  approvers: string[];
+  approvalThreshold?: number | null;
+  rationale?: string | null;
+  evidenceSnapshot?: Array<{
+    id: string;
+    fileName?: string | null;
+    note?: string | null;
+    checksum?: string | null;
+  }> | null;
+  resolvedAt: string;
+}
+
 /** The dispute fields `GET /api/jobs/:id` exposes on a job. */
 export interface JobDisputeSummaryApi {
   id: string;
   onChainId: string | number | null;
   status: string;
+  clientShare?: string | null;
+  freelancerShare?: string | null;
+  clientShareBaseUnits?: string | null;
+  freelancerShareBaseUnits?: string | null;
+  priorReleasedBaseUnits?: string | null;
   reason: string;
   createdAt?: string;
+  resolution?: DisputeResolutionApi | null;
 }
 
 /** Pagination metadata returned alongside a page of jobs. */
@@ -339,10 +597,10 @@ export async function fetchJobsPage(
   query: JobListQuery = {},
   signal?: AbortSignal,
 ): Promise<JobsPage> {
-  const res = await fetch(`${API_BASE_URL}/api/jobs${buildJobsQuery(query)}`, {
+  const res = await apiFetch(`${API_BASE_URL}/api/jobs${buildJobsQuery(query)}`, {
     signal,
   });
-  if (!res.ok) throw new Error(`Could not load jobs (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load jobs (HTTP ${res.status})`);
   const body = (await res.json()) as JobsPage | JobApi[];
   if (Array.isArray(body)) {
     const limit = query.limit ?? body.length;
@@ -368,40 +626,141 @@ export async function fetchJobs(
   return (await fetchJobsPage(query, signal)).data;
 }
 
-/** Fetch a single job by id (used for milestone deliverables, issue #65). */
-export async function fetchJob(id: string): Promise<JobApi> {
-  const res = await fetch(`${API_BASE_URL}/api/jobs/${encodeURIComponent(id)}`);
-  if (!res.ok) throw new Error(`Could not load job (HTTP ${res.status})`);
+export interface JobFetchOptions {
+  /** Wallet address whose cached bearer token should ride along when present. */
+  address?: string;
+  signal?: AbortSignal;
+}
+
+type OptionalAuthArg = string | AbortSignal | JobFetchOptions | undefined | null;
+
+function normalizeOptionalAuthArgs(
+  second?: OptionalAuthArg,
+  third?: OptionalAuthArg,
+): { address?: string; signal?: AbortSignal } {
+  let address: string | undefined;
+  let signal: AbortSignal | undefined;
+  for (const arg of [second, third]) {
+    if (typeof arg === "string") {
+      if (!address) address = arg;
+    } else if (arg && typeof arg === "object" && "aborted" in arg) {
+      if (!signal) signal = arg as AbortSignal;
+    } else if (arg && typeof arg === "object") {
+      const options = arg as JobFetchOptions;
+      if (typeof options.address === "string" && !address) address = options.address;
+      if (options.signal && !signal) signal = options.signal;
+    }
+  }
+  return { address, signal };
+}
+
+/**
+ * Resolve the cached token for an optional-auth read. With an explicit address
+ * only that session is considered; without one, a single cached session on
+ * this browser is reused so direct callers still benefit from owner scoping.
+ */
+function resolveCachedAuth(address?: string): { address?: string; token?: string } {
+  if (address) {
+    const token = getCachedAuthToken(address);
+    return token ? { address, token } : { address };
+  }
+  for (const [cachedAddress, cached] of tokenCache) {
+    if (cached.expiresAt > Date.now()) {
+      return { address: cachedAddress, token: cached.token };
+    }
+  }
+  try {
+    const storage = globalThis.sessionStorage;
+    if (storage) {
+      const keys: string[] = [];
+      for (let i = 0; i < storage.length; i++) {
+        const key = storage.key(i);
+        if (key?.startsWith(TOKEN_KEY_PREFIX)) keys.push(key);
+      }
+      for (const key of keys) {
+        const cachedAddress = key.slice(TOKEN_KEY_PREFIX.length);
+        const token = cachedAddress ? getCachedAuthToken(cachedAddress) : null;
+        if (token) return { address: cachedAddress, token };
+      }
+    }
+  } catch {
+    // Ignore storage access errors and treat the read as anonymous.
+  }
+  return {};
+}
+
+async function fetchOptionalAuth(
+  url: string,
+  address?: string,
+  signal?: AbortSignal,
+): Promise<Response> {
+  const auth = resolveCachedAuth(address);
+  if (!auth.token) return apiFetch(url, { signal });
+  return apiFetchWithAuth(
+    auth.address,
+    url,
+    { headers: withBearer(undefined, auth.token), signal },
+    auth.token,
+  );
+}
+
+/**
+ * Fetch a single job by id (used for milestone deliverables, issue #65).
+ *
+ * The endpoint uses optionalAuth so clients see every proposal, freelancers
+ * see their own and anonymous visitors see none; attach the cached bearer
+ * token of the connected wallet when one exists (issue #444).
+ */
+export async function fetchJob(
+  id: string,
+  addressOrSignalOrOptions?: OptionalAuthArg,
+  signalOrAddress?: OptionalAuthArg,
+): Promise<JobApi> {
+  const { address, signal } = normalizeOptionalAuthArgs(addressOrSignalOrOptions, signalOrAddress);
+  const res = await fetchOptionalAuth(
+    `${API_BASE_URL}/api/jobs/${encodeURIComponent(id)}`,
+    address,
+    signal,
+  );
+  if (!res.ok) throw await parseApiError(res, `Could not load job (HTTP ${res.status})`);
   return (await res.json()) as JobApi;
 }
 
 /**
  * Direct lookup for a job by its on-chain escrow ID (issue #173, #252).
  * Returns null if the job does not exist or has not been indexed yet (HTTP 404).
- * Throws on other non-2xx responses.
+ * Throws on other non-2xx responses. Attaches the cached token when available
+ * (issue #444).
  */
 export async function fetchJobByEscrow(
   escrowId: string | number | bigint,
-  signal?: AbortSignal,
+  addressOrSignalOrOptions?: OptionalAuthArg,
+  signalOrAddress?: OptionalAuthArg,
 ): Promise<JobApi | null> {
-  const res = await fetch(
+  const { address, signal } = normalizeOptionalAuthArgs(addressOrSignalOrOptions, signalOrAddress);
+  const res = await fetchOptionalAuth(
     `${API_BASE_URL}/api/jobs/by-escrow/${encodeURIComponent(escrowId.toString())}`,
-    { signal },
+    address,
+    signal,
   );
   if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`Could not load job by escrow (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load job by escrow (HTTP ${res.status})`);
   return (await res.json()) as JobApi;
 }
 
 /** Fetch the proposals submitted for a job (issue #63). */
-export async function fetchProposals(jobId: string, token: string): Promise<ProposalApi[]> {
-  const res = await fetchWithAuth(
-    undefined,
+export async function fetchProposals(
+  jobId: string,
+  token: string,
+  address?: string,
+): Promise<ProposalApi[]> {
+  const res = await apiFetchWithAuth(
+    address,
     `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/proposals`,
     { headers: { Authorization: `Bearer ${token}` } },
     token,
   );
-  if (!res.ok) throw new Error(`Could not load proposals (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load proposals (HTTP ${res.status})`);
   return (await res.json()) as ProposalApi[];
 }
 
@@ -411,7 +770,7 @@ export async function submitProposal(
   input: { coverLetter?: string; proposedRate?: string | number },
   token: string,
 ): Promise<ProposalApi> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/proposals`,
     {
@@ -424,10 +783,7 @@ export async function submitProposal(
     },
     token,
   );
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => null);
-    throw new Error(extractErrorMessage(errorData, `Could not submit proposal (HTTP ${res.status})`));
-  }
+  if (!res.ok) throw await parseApiError(res, `Could not submit proposal (HTTP ${res.status})`);
   return (await res.json()) as ProposalApi;
 }
 
@@ -437,7 +793,7 @@ export async function assignFreelancer(
   freelancerAddress: string,
   token: string,
 ): Promise<JobApi> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/assign`,
     {
@@ -450,10 +806,7 @@ export async function assignFreelancer(
     },
     token,
   );
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => null);
-    throw new Error(extractErrorMessage(errorData, `Could not assign freelancer (HTTP ${res.status})`));
-  }
+  if (!res.ok) throw await parseApiError(res, `Could not assign freelancer (HTTP ${res.status})`);
   return (await res.json()) as JobApi;
 }
 
@@ -464,7 +817,7 @@ export async function assignFreelancer(
  * row, so a retry after a dropped response settles without a special case here.
  */
 export async function cancelJob(jobId: string, token: string): Promise<JobApi> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/cancel`,
     {
@@ -473,11 +826,101 @@ export async function cancelJob(jobId: string, token: string): Promise<JobApi> {
     },
     token,
   );
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => null);
-    throw new Error(extractErrorMessage(errorData, `Could not cancel the job (HTTP ${res.status})`));
-  }
+  if (!res.ok) throw await parseApiError(res, `Could not cancel the job (HTTP ${res.status})`);
   return (await res.json()) as JobApi;
+}
+
+/** The API's maximum page size for `GET /api/jobs`. */
+export const USER_JOBS_PAGE_SIZE = 100;
+/**
+ * Safety bound on the pages fetched per role (100 x 50 = 5,000 jobs per role).
+ * The API is asked page by page using its own `hasMore` metadata, so a normal
+ * history stops at the last page; this cap only protects the browser from an
+ * unbounded loop if a server keeps reporting more pages.
+ */
+export const USER_JOBS_MAX_PAGES = 50;
+
+/** One role's full job history, with the server's total for that role. */
+export interface RoleJobsResult {
+  jobs: JobApi[];
+  /** Server-reported total for this role filter. */
+  total: number;
+  /** True when `USER_JOBS_MAX_PAGES` stopped paging before the final page. */
+  truncated: boolean;
+}
+
+/** Both roles' full job histories, kept separate for the activity summary. */
+export interface UserJobsByRoleResult {
+  asClient: RoleJobsResult;
+  asFreelancer: RoleJobsResult;
+}
+
+/** Fetch every page for one role filter, bounded by `USER_JOBS_MAX_PAGES`. */
+async function fetchAllRoleJobs(
+  role: "client" | "freelancer",
+  address: string,
+  signal?: AbortSignal,
+): Promise<RoleJobsResult> {
+  const jobs: JobApi[] = [];
+  let total = 0;
+  let page = 1;
+  let truncated = false;
+
+  for (;;) {
+    const result = await fetchJobsPage(
+      { [role]: address, page, limit: USER_JOBS_PAGE_SIZE },
+      signal,
+    );
+    jobs.push(...result.data);
+    total = Math.max(result.pagination.total, jobs.length);
+    const hasMore = result.pagination.hasMore || result.pagination.totalPages > page;
+    if (!hasMore || result.data.length === 0) break;
+    if (page >= USER_JOBS_MAX_PAGES) {
+      truncated = true;
+      break;
+    }
+    page += 1;
+  }
+
+  return { jobs, total, truncated };
+}
+
+/**
+ * Fetch all pages for both role filters without merging them.
+ *
+ * `Activity` needs the two lists separately for its role split; `Profile` and
+ * other history consumers use `fetchUserJobs` below. Both role histories are
+ * read in parallel, and each role walks the API's pagination metadata until
+ * the final page (or the bounded safety cap).
+ */
+export async function fetchUserJobsByRole(
+  address: string,
+  signal?: AbortSignal,
+): Promise<UserJobsByRoleResult> {
+  const [asClient, asFreelancer] = await Promise.all([
+    fetchAllRoleJobs("client", address, signal),
+    fetchAllRoleJobs("freelancer", address, signal),
+  ]);
+  return { asClient, asFreelancer };
+}
+
+/** Summary metadata attached to arrays returned by `fetchUserJobs`. */
+export interface UserJobsMeta {
+  /** Number of unique jobs loaded after merging both roles. */
+  loaded: number;
+  /** Server-reported total for the client filter. */
+  totalClient: number;
+  /** Server-reported total for the freelancer filter. */
+  totalFreelancer: number;
+  /** True when a role history hit `USER_JOBS_MAX_PAGES`. */
+  truncated: boolean;
+}
+
+type JobApiListWithMeta = JobApi[] & { meta?: UserJobsMeta };
+
+/** Return the pagination metadata attached to a `fetchUserJobs` result, if any. */
+export function getUserJobsMeta(jobs: JobApi[]): UserJobsMeta | null {
+  return (jobs as JobApiListWithMeta).meta ?? null;
 }
 
 /**
@@ -485,21 +928,32 @@ export async function cancelJob(jobId: string, token: string): Promise<JobApi> {
  *
  * The API filters by one role at a time, so this asks for both and merges them:
  * a job where the same address is somehow both parties must not be listed twice.
+ * Every page of each role history is fetched through the pagination metadata so
+ * an address with more than 100 jobs per role still sees its complete history;
+ * `USER_JOBS_MAX_PAGES` bounds the work if the server misreports pagination.
  * Newest first, using `createdAt` when the API provided one.
  */
 export async function fetchUserJobs(
   address: string,
   signal?: AbortSignal,
 ): Promise<JobApi[]> {
-  const [asClient, asFreelancer] = await Promise.all([
-    fetchJobs({ client: address, limit: 100 }, signal),
-    fetchJobs({ freelancer: address, limit: 100 }, signal),
-  ]);
+  const { asClient, asFreelancer } = await fetchUserJobsByRole(address, signal);
   const byId = new Map<string, JobApi>();
-  for (const job of [...asClient, ...asFreelancer]) byId.set(job.id, job);
-  return [...byId.values()].sort((a, b) =>
+  for (const job of [...asClient.jobs, ...asFreelancer.jobs]) byId.set(job.id, job);
+  const merged: JobApiListWithMeta = [...byId.values()].sort((a, b) =>
     (b.createdAt ?? "").localeCompare(a.createdAt ?? ""),
   );
+  // Non-enumerable so code that copies or serializes the array sees only jobs.
+  Object.defineProperty(merged, "meta", {
+    value: {
+      loaded: merged.length,
+      totalClient: asClient.total,
+      totalFreelancer: asFreelancer.total,
+      truncated: asClient.truncated || asFreelancer.truncated,
+    } satisfies UserJobsMeta,
+    enumerable: false,
+  });
+  return merged;
 }
 
 /** A single rating an address received, with the job it refers to. */
@@ -513,22 +967,44 @@ export interface ReceivedRatingApi {
   rater?: { stellarAddress: string } | null;
 }
 
+/** One page of ratings received, with the server's total and next cursor. */
+export interface ReceivedRatingsPage {
+  data: ReceivedRatingApi[];
+  pagination: {
+    limit: number;
+    total: number;
+    nextCursor: string | null;
+  };
+}
+
+export interface RatingsQuery {
+  cursor?: string;
+  limit?: number;
+  signal?: AbortSignal;
+}
+
 /**
  * The individual ratings an address received, newest first (issue #69).
  *
  * `GET /api/reputation/:address` only returns the aggregate; this is the detail
- * behind it — score, job and date per rating.
+ * behind it — score, job and date per rating. The endpoint is cursor-paginated
+ * (issue #450): pass `cursor` from the previous page's `nextCursor` to load
+ * older ratings.
  */
 export async function fetchRatingsReceived(
   address: string,
-  signal?: AbortSignal,
-): Promise<ReceivedRatingApi[]> {
-  const res = await fetch(
-    `${API_BASE_URL}/api/reputation/${encodeURIComponent(address)}/ratings`,
-    { signal },
+  query: RatingsQuery = {},
+): Promise<ReceivedRatingsPage> {
+  const params = new URLSearchParams();
+  if (query.cursor) params.set("cursor", query.cursor);
+  if (query.limit !== undefined) params.set("limit", String(query.limit));
+  const qs = params.toString();
+  const res = await apiFetch(
+    `${API_BASE_URL}/api/reputation/${encodeURIComponent(address)}/ratings${qs ? `?${qs}` : ""}`,
+    { signal: query.signal },
   );
-  if (!res.ok) throw new Error(`Could not load ratings (HTTP ${res.status})`);
-  return (await res.json()) as ReceivedRatingApi[];
+  if (!res.ok) throw await parseApiError(res, `Could not load ratings (HTTP ${res.status})`);
+  return (await res.json()) as ReceivedRatingsPage;
 }
 
 /**
@@ -565,11 +1041,11 @@ export async function fetchTransactions(
   limit = 20,
   signal?: AbortSignal,
 ): Promise<TransactionHistoryApi> {
-  const res = await fetch(
+  const res = await apiFetch(
     `${API_BASE_URL}/api/users/${encodeURIComponent(address)}/transactions?page=${page}&limit=${limit}`,
     { signal },
   );
-  if (!res.ok) throw new Error(`Could not load transactions (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load transactions (HTTP ${res.status})`);
   return (await res.json()) as TransactionHistoryApi;
 }
 
@@ -600,11 +1076,11 @@ export async function fetchReminders(
   address: string,
   signal?: AbortSignal,
 ): Promise<ReminderApi[]> {
-  const res = await fetch(
+  const res = await apiFetch(
     `${API_BASE_URL}/api/users/${encodeURIComponent(address)}/reminders`,
     { signal },
   );
-  if (!res.ok) throw new Error(`Could not load reminders (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load reminders (HTTP ${res.status})`);
   return (await res.json()) as ReminderApi[];
 }
 
@@ -617,6 +1093,10 @@ export interface ReceiptMilestoneApi {
   status: string;
   deadline: string | null;
   releasedAt: string | null;
+  refunded?: boolean | null;
+  refundedAmount?: string | null;
+  refundedAt?: string | null;
+  preResolutionReleasedAmount?: string | null;
 }
 
 /** One indexed event as the receipt reports it. */
@@ -652,7 +1132,7 @@ export interface EscrowReceiptApi {
   };
   milestones: ReceiptMilestoneApi[];
   events: ReceiptEventApi[];
-  totals: { released: string; outstanding: string };
+  totals: { released: string; refunded?: string; reclaimed?: string; outstanding: string };
 }
 
 /** Fetch the receipt for an escrow. Throws, with the status, on a non-2xx. */
@@ -660,11 +1140,11 @@ export async function fetchReceipt(
   escrowId: string | number | bigint,
   signal?: AbortSignal,
 ): Promise<EscrowReceiptApi> {
-  const res = await fetch(
+  const res = await apiFetch(
     `${API_BASE_URL}/api/escrow/${encodeURIComponent(String(escrowId))}/receipt`,
     { signal },
   );
-  if (!res.ok) throw new Error(`Could not load the receipt (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load the receipt (HTTP ${res.status})`);
   return (await res.json()) as EscrowReceiptApi;
 }
 
@@ -697,25 +1177,52 @@ export interface CreateJobInput {
 }
 
 /**
- * The caller's bookmarked jobs, most recently saved first (issue #71).
+ * One page of the caller's bookmarked jobs, most recently saved first
+ * (issues #71, #459).
  *
- * Returns the same shape as `fetchJobs`, so the dashboard renders a saved job
- * with the component it already uses for every other row.
+ * Returns the same shape as `fetchJobsPage`, so the dashboard renders a saved
+ * job with the component it already uses for every other row. A bare array
+ * (the pre-pagination response) is still accepted.
  */
-export async function fetchSavedJobs(token: string): Promise<JobApi[]> {
-  const res = await fetchWithAuth(
+export async function fetchSavedJobsPage(
+  token: string,
+  query: { page?: number; limit?: number } = {},
+): Promise<JobsPage> {
+  const params = new URLSearchParams();
+  if (query.page !== undefined) params.set("page", String(query.page));
+  if (query.limit !== undefined) params.set("limit", String(query.limit));
+  const qs = params.toString();
+  const res = await apiFetchWithAuth(
     undefined,
-    `${API_BASE_URL}/api/jobs/saved`,
+    `${API_BASE_URL}/api/jobs/saved${qs ? `?${qs}` : ""}`,
     { headers: { Authorization: `Bearer ${token}` } },
     token,
   );
-  if (!res.ok) throw new Error(`Could not load saved jobs (HTTP ${res.status})`);
-  return (await res.json()) as JobApi[];
+  if (!res.ok) throw await parseApiError(res, `Could not load saved jobs (HTTP ${res.status})`);
+  const body = (await res.json()) as JobsPage | JobApi[];
+  if (Array.isArray(body)) {
+    return {
+      data: body,
+      pagination: {
+        total: body.length,
+        page: query.page ?? 1,
+        limit: query.limit ?? body.length,
+        totalPages: body.length > 0 ? 1 : 0,
+        hasMore: false,
+      },
+    };
+  }
+  return body;
+}
+
+/** The first page of the caller's bookmarked jobs. */
+export async function fetchSavedJobs(token: string): Promise<JobApi[]> {
+  return (await fetchSavedJobsPage(token)).data;
 }
 
 /** Bookmark a job. Idempotent on the server, so a double click is harmless. */
 export async function saveJob(jobId: string, token: string): Promise<void> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/save`,
     {
@@ -724,12 +1231,12 @@ export async function saveJob(jobId: string, token: string): Promise<void> {
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not save the job (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not save the job (HTTP ${res.status})`);
 }
 
 /** Remove a bookmark. Unsaving one that was never saved is not an error. */
 export async function unsaveJob(jobId: string, token: string): Promise<void> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/save`,
     {
@@ -738,7 +1245,7 @@ export async function unsaveJob(jobId: string, token: string): Promise<void> {
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not remove the bookmark (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not remove the bookmark (HTTP ${res.status})`);
 }
 
 /**
@@ -757,30 +1264,40 @@ export async function authenticate(
   options: { fresh?: boolean } = {},
 ): Promise<string> {
   if (!options.fresh) {
-    const cached = tokenCache.get(address);
-    if (cached && cached.expiresAt > Date.now()) return cached.token;
+    const cached = getCachedAuthToken(address);
+    if (cached) return cached;
     const inflight = pendingAuth.get(address);
     if (inflight) return inflight;
   }
 
+  const epoch = authEpoch;
   const challenge = (async () => {
-    const challengeRes = await fetch(
+    const challengeRes = await apiFetch(
       `${API_BASE_URL}/api/users/challenge?address=${encodeURIComponent(address)}`,
     );
     if (!challengeRes.ok) {
-      throw new Error(`Could not get an auth challenge (HTTP ${challengeRes.status})`);
+      throw await parseApiError(
+        challengeRes,
+        `Could not get an auth challenge (HTTP ${challengeRes.status})`,
+      );
     }
     const { nonce } = (await challengeRes.json()) as { nonce: string };
 
     const signature = await signMessage(nonce);
-    const authRes = await fetch(`${API_BASE_URL}/api/users/auth`, {
+    const authRes = await apiFetch(`${API_BASE_URL}/api/users/auth`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ address, signature, nonce }),
     });
-    if (!authRes.ok) throw new Error(`Authentication failed (HTTP ${authRes.status})`);
+    if (!authRes.ok) {
+      throw await parseApiError(authRes, `Authentication failed (HTTP ${authRes.status})`);
+    }
     const { token } = (await authRes.json()) as { token: string };
+    if (epoch !== authEpoch) {
+      throw new Error("Authentication was cancelled because the session was cleared.");
+    }
     tokenCache.set(address, { token, expiresAt: Date.now() + TOKEN_TTL_MS });
+    writeStoredToken(address, token);
     return token;
   })();
 
@@ -792,9 +1309,60 @@ export async function authenticate(
   }
 }
 
+/** Revoke one bearer token on the backend (POST /api/users/logout). */
+export async function logout(token: string): Promise<void> {
+  const res = await apiFetch(`${API_BASE_URL}/api/users/logout`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) throw await parseApiError(res, `Could not log out (HTTP ${res.status})`);
+}
+
+/**
+ * Sign out: best-effort backend revocation of all cached bearer tokens, then
+ * immediately clear every client token cache/storage entry and reject any
+ * pending 401 recovery so no caller keeps hanging with a revoked session.
+ */
+export async function logoutAndClearAuth(address?: string): Promise<void> {
+  const tokens = new Set<string>();
+  if (address !== undefined) {
+    const token = getCachedAuthToken(address);
+    if (token) tokens.add(token);
+  } else {
+    for (const cached of tokenCache.values()) tokens.add(cached.token);
+    try {
+      const storage = globalThis.sessionStorage;
+      if (storage) {
+        for (let i = 0; i < storage.length; i++) {
+          const key = storage.key(i);
+          if (key?.startsWith(TOKEN_KEY_PREFIX)) {
+            const value = storage.getItem(key);
+            if (value) tokens.add(value);
+          }
+        }
+      }
+    } catch {
+      // Ignore storage access errors.
+    }
+  }
+
+  // Start revocation before clearing so the captured token is sent, then clear
+  // client state synchronously (before the first await yields).
+  const revocations = Promise.allSettled(
+    [...tokens].map((token) => logout(token)),
+  );
+  rejectSessionExpired("You have been signed out.");
+  clearAuthToken(address);
+  await revocations;
+}
+
 /** Create the off-chain job record (requires a token from `authenticate`). */
-export async function createJob(input: CreateJobInput, token: string): Promise<JobApi> {
-  const res = await fetchWithAuth(
+export async function createJob(
+  input: CreateJobInput,
+  token: string,
+  idempotencyKey?: string,
+): Promise<JobApi> {
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs`,
     {
@@ -802,12 +1370,13 @@ export async function createJob(input: CreateJobInput, token: string): Promise<J
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${token}`,
+        ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
       },
       body: JSON.stringify(input),
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not save the job (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not save the job (HTTP ${res.status})`);
   return (await res.json()) as JobApi;
 }
 
@@ -817,7 +1386,7 @@ export async function linkEscrowId(
   escrowId: number,
   token: string,
 ): Promise<void> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/escrow/sync/${jobId}`,
     {
@@ -830,7 +1399,7 @@ export async function linkEscrowId(
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not link the escrow (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not link the escrow (HTTP ${res.status})`);
 }
 
 export interface SubmitRatingInput {
@@ -865,7 +1434,7 @@ export async function submitRating(
   input: SubmitRatingInput,
   token: string,
 ): Promise<{ rating: SubmittedRating; xdr: string }> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/reputation`,
     {
@@ -878,7 +1447,7 @@ export async function submitRating(
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not record the rating (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not record the rating (HTTP ${res.status})`);
   return (await res.json()) as { rating: SubmittedRating; xdr: string };
 }
 
@@ -889,6 +1458,11 @@ export interface DisputeApi {
   onChainId: string | number | null;
   status: string;
   reason: string;
+  raiseTxHash?: string | null;
+  resolvedTxHash?: string | null;
+  resolvedByAddress?: string | null;
+  onChainVerifiedAt?: string | null;
+  verificationEvidence?: Record<string, unknown> | null;
 }
 
 /**
@@ -906,10 +1480,10 @@ export interface DisputeApi {
  * API-first integrators follow.
  */
 export async function createDispute(
-  input: { jobId: string; reason: string },
+  input: { jobId: string; reason: string; txHash?: string },
   token: string,
-): Promise<{ dispute: DisputeApi; xdr: string }> {
-  const res = await fetchWithAuth(
+): Promise<{ dispute: DisputeApi; xdr: string | null }> {
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/disputes`,
     {
@@ -922,8 +1496,8 @@ export async function createDispute(
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not record the dispute (HTTP ${res.status})`);
-  return (await res.json()) as { dispute: DisputeApi; xdr: string };
+  if (!res.ok) throw await parseApiError(res, `Could not record the dispute (HTTP ${res.status})`);
+  return (await res.json()) as { dispute: DisputeApi; xdr: string | null };
 }
 
 /**
@@ -938,8 +1512,9 @@ export async function linkDisputeId(
   disputeId: string,
   onChainId: number | bigint,
   token: string,
+  txHash?: string,
 ): Promise<DisputeApi> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/disputes/${disputeId}/sync`,
     {
@@ -948,12 +1523,175 @@ export async function linkDisputeId(
         "Content-Type": "application/json",
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ onChainId: Number(onChainId) }),
+      body: JSON.stringify({
+        onChainId: Number(onChainId),
+        ...(txHash ? { txHash } : {}),
+      }),
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not record the dispute id (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not record the dispute id (HTTP ${res.status})`);
   return (await res.json()) as DisputeApi;
+}
+
+export async function submitMilestone(
+  milestoneId: string,
+  token: string,
+  input: { submitTxHash?: string; note?: string } = {},
+): Promise<JobMilestoneApi> {
+  const res = await apiFetchWithAuth(
+    undefined,
+    `${API_BASE_URL}/api/milestones/${encodeURIComponent(milestoneId)}/submit`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(input),
+    },
+    token,
+  );
+  if (!res.ok) throw await parseApiError(res, `Could not submit milestone (HTTP ${res.status})`);
+  return (await res.json()) as JobMilestoneApi;
+}
+
+export async function requestMilestoneChanges(
+  milestoneId: string,
+  token: string,
+  input: { reason: string; deliverableId?: string },
+): Promise<{ changeRequest: MilestoneChangeRequestApi; milestone: JobMilestoneApi }> {
+  const res = await apiFetchWithAuth(
+    undefined,
+    `${API_BASE_URL}/api/milestones/${encodeURIComponent(milestoneId)}/change-requests`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(input),
+    },
+    token,
+  );
+  if (!res.ok) throw await parseApiError(res, `Could not request changes (HTTP ${res.status})`);
+  return (await res.json()) as {
+    changeRequest: MilestoneChangeRequestApi;
+    milestone: JobMilestoneApi;
+  };
+}
+
+export async function resubmitMilestone(
+  milestoneId: string,
+  token: string,
+  input: { note?: string; deliverableId?: string },
+): Promise<{ milestone: JobMilestoneApi }> {
+  const res = await apiFetchWithAuth(
+    undefined,
+    `${API_BASE_URL}/api/milestones/${encodeURIComponent(milestoneId)}/resubmit`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(input),
+    },
+    token,
+  );
+  if (!res.ok) throw await parseApiError(res, `Could not resubmit milestone (HTTP ${res.status})`);
+  return (await res.json()) as { milestone: JobMilestoneApi };
+}
+
+export async function getDisputeResolution(
+  disputeId: string,
+  token: string,
+): Promise<DisputeResolutionApi> {
+  const res = await apiFetchWithAuth(
+    undefined,
+    `${API_BASE_URL}/api/disputes/${encodeURIComponent(disputeId)}/resolution`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+    },
+    token,
+  );
+  if (!res.ok) throw await parseApiError(res, `Could not load dispute resolution (HTTP ${res.status})`);
+  return (await res.json()) as DisputeResolutionApi;
+}
+
+export interface ResolveDisputeInput {
+  /** Whole units of the job's asset (converted at its decimals by the API). */
+  clientShare: number;
+  freelancerShare: number;
+}
+
+/**
+ * Ask the API to validate the resolve preconditions and build the
+ * `dispute.arbitrate` transaction (issue #512). Authorization is checked on the
+ * server against the arbitrator panel; the wallet still signs the call itself
+ * through `useEscrow.resolveDispute`.
+ */
+export async function requestDisputeResolve(
+  disputeId: string,
+  input: ResolveDisputeInput,
+  token: string,
+): Promise<{ xdr: string }> {
+  const res = await apiFetchWithAuth(
+    undefined,
+    `${API_BASE_URL}/api/disputes/${encodeURIComponent(disputeId)}/resolve`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(input),
+    },
+    token,
+  );
+  if (!res.ok) throw await parseApiError(res, `Could not prepare dispute resolution (HTTP ${res.status})`);
+  return (await res.json()) as { xdr: string };
+}
+
+/**
+ * Recover a dispute that exists on-chain but is missing or unlinked off-chain
+ * (#515). The API resolves the on-chain id via `dispute_for(escrow)` when not
+ * supplied, verifies ownership, and upserts one row per job.
+ */
+export async function reconcileDispute(
+  input: {
+    jobId: string;
+    reason?: string;
+    onChainId?: number;
+    txHash?: string;
+  },
+  token: string,
+): Promise<{
+  dispute: DisputeApi;
+  reconciled: boolean;
+  onChainId: string;
+  verifiedAt: string;
+}> {
+  const res = await apiFetchWithAuth(
+    undefined,
+    `${API_BASE_URL}/api/disputes/reconcile`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(input),
+    },
+    token,
+  );
+  if (!res.ok) throw await parseApiError(res, `Could not recover the dispute (HTTP ${res.status})`);
+  return (await res.json()) as {
+    dispute: DisputeApi;
+    reconciled: boolean;
+    onChainId: string;
+    verifiedAt: string;
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -966,38 +1704,98 @@ export interface DisputeEvidenceApi {
   disputeId: string;
   note: string | null;
   fileName: string | null;
+  /** External http(s) URL; null when content is stored inline and fetched lazily. */
   fileUrl: string | null;
   fileSize: number | null;
   fileType: string | null;
+  checksum?: string | null;
+  contentHash?: string | null;
+  contentBytes?: number | null;
+  purgedAt?: string | null;
+  hasInlineContent?: boolean;
+  /** Authorized endpoint that serves this item's inline bytes on demand. */
+  contentUrl?: string | null;
   createdAt: string;
   author?: { stellarAddress: string; displayName?: string | null };
+}
+
+export interface DisputeEvidenceLimits {
+  maxItems: number;
+  maxBytesPerItem: number;
+  maxTotalBytes: number;
+}
+
+export interface DisputeEvidenceUsage {
+  items: number;
+  totalBytes: number;
+}
+
+export interface DisputeEvidencePage {
+  evidence: DisputeEvidenceApi[];
+  pageInfo: { limit: number; hasMore: boolean; nextCursor: string | null };
+  limits: DisputeEvidenceLimits;
+  usage: DisputeEvidenceUsage;
+}
+
+export interface DisputeEvidenceMutation {
+  evidence: DisputeEvidenceApi;
+  usage: DisputeEvidenceUsage;
+  limits: DisputeEvidenceLimits;
 }
 
 export interface AddDisputeEvidenceInput {
   note?: string;
   fileName?: string;
-  /** An http(s) link or a `data:` URL produced by the browser file picker. */
+  /** A public HTTPS link or a base64 `data:` URL for an allowlisted passive type. */
   fileUrl?: string;
   fileSize?: number;
   fileType?: string;
 }
 
 /**
- * The evidence on a dispute, oldest first. Readable by the job's two parties and
- * by configured arbitrators; a third party receives a 403 from the API.
+ * One page of evidence metadata, oldest first. Readable by the job's two
+ * parties and configured arbitrators; inline attachment payloads are omitted
+ * from the list and fetched via `fetchDisputeEvidenceContent`.
  */
 export async function fetchDisputeEvidence(
   disputeId: string,
   token: string,
-): Promise<DisputeEvidenceApi[]> {
-  const res = await fetchWithAuth(
+  options: { cursor?: string | null; limit?: number } = {},
+): Promise<DisputeEvidencePage> {
+  const params = new URLSearchParams();
+  if (options.cursor) params.set("cursor", options.cursor);
+  if (options.limit !== undefined) params.set("limit", String(options.limit));
+  const query = params.toString();
+  const res = await apiFetchWithAuth(
     undefined,
-    `${API_BASE_URL}/api/disputes/${encodeURIComponent(disputeId)}/evidence`,
+    `${API_BASE_URL}/api/disputes/${encodeURIComponent(disputeId)}/evidence${
+      query ? `?${query}` : ""
+    }`,
     { headers: { Authorization: `Bearer ${token}` } },
     token,
   );
-  if (!res.ok) throw new Error(`Could not load dispute evidence (HTTP ${res.status})`);
-  return (await res.json()) as DisputeEvidenceApi[];
+  if (!res.ok) throw await parseApiError(res, `Could not load dispute evidence (HTTP ${res.status})`);
+  return (await res.json()) as DisputeEvidencePage;
+}
+
+/** Fetch one inline attachment's bytes on demand. */
+export async function fetchDisputeEvidenceContent(
+  disputeId: string,
+  evidenceId: string,
+  token: string,
+): Promise<Blob> {
+  const res = await apiFetchWithAuth(
+    undefined,
+    `${API_BASE_URL}/api/disputes/${encodeURIComponent(disputeId)}/evidence/${encodeURIComponent(
+      evidenceId,
+    )}/content`,
+    { headers: { Authorization: `Bearer ${token}` } },
+    token,
+  );
+  if (!res.ok) {
+    throw await parseApiError(res, `Could not load attachment content (HTTP ${res.status})`);
+  }
+  return res.blob();
 }
 
 /** Add a note, a file, or both to a dispute before arbitration. */
@@ -1005,8 +1803,8 @@ export async function addDisputeEvidence(
   disputeId: string,
   input: AddDisputeEvidenceInput,
   token: string,
-): Promise<DisputeEvidenceApi> {
-  const res = await fetchWithAuth(
+): Promise<DisputeEvidenceMutation> {
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/disputes/${encodeURIComponent(disputeId)}/evidence`,
     {
@@ -1019,22 +1817,79 @@ export async function addDisputeEvidence(
     },
     token,
   );
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => null);
-    throw new Error(extractErrorMessage(errorData, `Could not add dispute evidence (HTTP ${res.status})`));
-  }
-  return (await res.json()) as DisputeEvidenceApi;
+  if (!res.ok) throw await parseApiError(res, `Could not add dispute evidence (HTTP ${res.status})`);
+  return (await res.json()) as DisputeEvidenceMutation;
+}
+
+// ---------------------------------------------------------------------------
+// Dispute approvals and anti-griefing economics (#519, #520)
+// ---------------------------------------------------------------------------
+
+export interface DisputeApprovalApi {
+  id: string;
+  panelVersion: number;
+  arbitrator: string;
+  clientShare: string;
+  freelancerShare: string;
+  txHash: string | null;
+  ledger: number;
+  eventId: string;
+  approvedAt: string;
+  validForActivePanel: boolean;
+}
+
+export interface DisputeApprovalsApi {
+  disputeId: string;
+  onChainId: string;
+  panelVersion: number;
+  threshold: number;
+  panel: string[];
+  approvals: DisputeApprovalApi[];
+}
+
+/** Indexed approval audit trail plus live panel consensus configuration. */
+export async function fetchDisputeApprovals(
+  disputeId: string,
+): Promise<DisputeApprovalsApi> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/api/disputes/${encodeURIComponent(disputeId)}/approvals`,
+  );
+  if (!res.ok) throw await parseApiError(res, `Could not load dispute approvals (HTTP ${res.status})`);
+  return (await res.json()) as DisputeApprovalsApi;
+}
+
+export interface DisputeEconomicsApi {
+  bondAmount: string;
+  maxActiveDisputesPerAddress: number;
+  asset: string;
+}
+
+/** Admin-configured dispute bond and per-address active-dispute limit. */
+export async function fetchDisputeEconomics(): Promise<DisputeEconomicsApi> {
+  const res = await apiFetch(`${API_BASE_URL}/api/disputes/economics`);
+  if (!res.ok) throw await parseApiError(res, `Could not load dispute economics (HTTP ${res.status})`);
+  return (await res.json()) as DisputeEconomicsApi;
 }
 
 // ---------------------------------------------------------------------------
 // Notifications (#66)
 // ---------------------------------------------------------------------------
 
+export type NotificationTypeApi =
+  | "FUNDED"
+  | "RELEASED"
+  | "DISPUTED"
+  | "RESOLVED"
+  | "SUBMITTED"
+  | "REVISION_REQUESTED"
+  | "MILESTONE_REMINDER"
+  | "JOB_CANCELLED";
+
 export interface NotificationApi {
   id: string;
   userId: string;
   jobId: string | null;
-  type: "FUNDED" | "RELEASED" | "DISPUTED" | "RESOLVED";
+  type: NotificationTypeApi;
   title: string;
   message: string;
   read: boolean;
@@ -1044,24 +1899,49 @@ export interface NotificationApi {
 export interface NotificationsResponse {
   notifications: NotificationApi[];
   unreadCount: number;
+  /** Opaque cursor for the next page; null/absent when there are no more rows. */
+  nextCursor?: string | null;
+}
+
+export interface FetchNotificationsOptions {
+  unreadOnly?: boolean;
+  /** Cursor returned by a previous page (issue #446). */
+  cursor?: string | null;
+  /** Page size accepted by the backend cursor pagination API. */
+  limit?: number;
+  /** Wallet address whose cached token should be cleared on 401 (issue #444). */
+  address?: string;
+  signal?: AbortSignal;
 }
 
 /** Fetch user notifications (requires bearer token). */
 export async function fetchNotifications(
   token: string,
-  unreadOnly = false,
-  signal?: AbortSignal,
+  optionsOrUnreadOnly: FetchNotificationsOptions | boolean = {},
+  maybeSignal?: AbortSignal,
+  maybeAddress?: string,
 ): Promise<NotificationsResponse> {
-  const res = await fetchWithAuth(
-    undefined,
-    `${API_BASE_URL}/api/notifications${unreadOnly ? "?unread=true" : ""}`,
+  const options: FetchNotificationsOptions =
+    typeof optionsOrUnreadOnly === "boolean"
+      ? { unreadOnly: optionsOrUnreadOnly, signal: maybeSignal, address: maybeAddress }
+      : optionsOrUnreadOnly;
+
+  const params = new URLSearchParams();
+  if (options.unreadOnly) params.set("unread", "true");
+  if (options.cursor) params.set("cursor", options.cursor);
+  if (options.limit !== undefined) params.set("limit", String(options.limit));
+  const query = params.toString();
+
+  const res = await apiFetchWithAuth(
+    options.address,
+    `${API_BASE_URL}/api/notifications${query ? `?${query}` : ""}`,
     {
       headers: { Authorization: `Bearer ${token}` },
-      signal,
+      signal: options.signal,
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not load notifications (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load notifications (HTTP ${res.status})`);
   return (await res.json()) as NotificationsResponse;
 }
 
@@ -1069,9 +1949,10 @@ export async function fetchNotifications(
 export async function markNotificationRead(
   token: string,
   notificationId: string,
+  address?: string,
 ): Promise<NotificationApi> {
-  const res = await fetchWithAuth(
-    undefined,
+  const res = await apiFetchWithAuth(
+    address,
     `${API_BASE_URL}/api/notifications/${notificationId}/read`,
     {
       method: "PATCH",
@@ -1079,14 +1960,17 @@ export async function markNotificationRead(
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not mark notification as read (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not mark notification as read (HTTP ${res.status})`);
   return (await res.json()) as NotificationApi;
 }
 
 /** Mark all notifications for the user as read. */
-export async function markAllNotificationsRead(token: string): Promise<void> {
-  const res = await fetchWithAuth(
-    undefined,
+export async function markAllNotificationsRead(
+  token: string,
+  address?: string,
+): Promise<void> {
+  const res = await apiFetchWithAuth(
+    address,
     `${API_BASE_URL}/api/notifications/read-all`,
     {
       method: "PATCH",
@@ -1094,7 +1978,7 @@ export async function markAllNotificationsRead(token: string): Promise<void> {
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not mark all notifications as read (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not mark all notifications as read (HTTP ${res.status})`);
 }
 
 // ---------------------------------------------------------------------------
@@ -1146,11 +2030,11 @@ export async function fetchFreelancers(
   query: FreelancerListQuery = {},
   signal?: AbortSignal,
 ): Promise<FreelancersResponse> {
-  const res = await fetch(
+  const res = await apiFetch(
     `${API_BASE_URL}/api/users/freelancers${buildFreelancersQuery(query)}`,
     { signal },
   );
-  if (!res.ok) throw new Error(`Could not load freelancers (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load freelancers (HTTP ${res.status})`);
   const data = await res.json();
   if (Array.isArray(data)) {
     return {
@@ -1195,13 +2079,13 @@ export interface UnreadCounts {
  * third party gets a 403 from the API.
  */
 export async function fetchMessages(jobId: string, token: string): Promise<MessageApi[]> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/messages/${encodeURIComponent(jobId)}`,
     { headers: { Authorization: `Bearer ${token}` } },
     token,
   );
-  if (!res.ok) throw new Error(`Could not load the conversation (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load the conversation (HTTP ${res.status})`);
   return (await res.json()) as MessageApi[];
 }
 
@@ -1211,7 +2095,7 @@ export async function sendMessage(
   body: string,
   token: string,
 ): Promise<MessageApi> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/messages/${encodeURIComponent(jobId)}`,
     {
@@ -1224,32 +2108,63 @@ export async function sendMessage(
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not send the message (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not send the message (HTTP ${res.status})`);
   return (await res.json()) as MessageApi;
 }
 
 /** Mark the other party's messages in this job read; returns how many changed. */
 export async function markMessagesRead(jobId: string, token: string): Promise<number> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/messages/${encodeURIComponent(jobId)}/read`,
     { method: "POST", headers: { Authorization: `Bearer ${token}` } },
     token,
   );
-  if (!res.ok) throw new Error(`Could not update read state (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not update read state (HTTP ${res.status})`);
   const { markedRead } = (await res.json()) as { markedRead: number };
   return markedRead;
 }
 
+/**
+ * Exchange the bearer session for a short-lived, single-use SSE ticket (#510).
+ * Keeps the long-lived JWT out of stream URLs, access logs, and proxies.
+ */
+export async function fetchStreamTicket(
+  jobId: string,
+  token: string,
+): Promise<{ ticket: string; expiresInSeconds: number }> {
+  const res = await apiFetchWithAuth(
+    undefined,
+    `${API_BASE_URL}/api/messages/${encodeURIComponent(jobId)}/stream-ticket`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    },
+    token,
+  );
+  if (!res.ok) throw await parseApiError(res, `Could not open the message stream (HTTP ${res.status})`);
+  return (await res.json()) as { ticket: string; expiresInSeconds: number };
+}
+
+/** Build the SSE URL against the configured API origin with an opaque ticket. */
+export function buildMessageStreamUrl(
+  jobId: string,
+  ticket: string,
+  baseUrl: string = API_BASE_URL,
+): string {
+  const origin = baseUrl.replace(/\/+$/, "");
+  return `${origin}/api/messages/${encodeURIComponent(jobId)}/stream?ticket=${encodeURIComponent(ticket)}`;
+}
+
 /** Total unread messages, plus one count per job, for the authenticated user. */
 export async function fetchUnreadCounts(token: string): Promise<UnreadCounts> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/messages/unread`,
     { headers: { Authorization: `Bearer ${token}` } },
     token,
   );
-  if (!res.ok) throw new Error(`Could not load unread counts (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load unread counts (HTTP ${res.status})`);
   return (await res.json()) as UnreadCounts;
 }
 
@@ -1269,7 +2184,7 @@ export async function uploadDeliverable(
   },
   token: string,
 ): Promise<DeliverableApi> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/milestones/${encodeURIComponent(milestoneId)}/deliverables`,
     {
@@ -1282,10 +2197,7 @@ export async function uploadDeliverable(
     },
     token,
   );
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => null);
-    throw new Error(extractErrorMessage(errorData, `Could not upload deliverable (HTTP ${res.status})`));
-  }
+  if (!res.ok) throw await parseApiError(res, `Could not upload deliverable (HTTP ${res.status})`);
   return (await res.json()) as DeliverableApi;
 }
 
@@ -1301,8 +2213,9 @@ export async function uploadJobMilestoneDeliverable(
     description?: string;
   },
   token: string,
+  options?: { signal?: AbortSignal },
 ): Promise<DeliverableApi> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/milestones/${milestoneIndex}/deliverables`,
     {
@@ -1312,13 +2225,45 @@ export async function uploadJobMilestoneDeliverable(
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify(input),
+      ...(options?.signal ? { signal: options.signal } : {}),
     },
     token,
   );
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => null);
-    throw new Error(extractErrorMessage(errorData, `Could not upload deliverable (HTTP ${res.status})`));
-  }
+  if (!res.ok) throw await parseApiError(res, `Could not upload deliverable (HTTP ${res.status})`);
+  return (await res.json()) as DeliverableApi;
+}
+
+/** Replace an existing current deliverable on a milestone by job id and index (#523). */
+export async function replaceJobMilestoneDeliverable(
+  jobId: string,
+  milestoneIndex: number,
+  deliverableId: string,
+  input: {
+    fileName: string;
+    fileUrl: string;
+    fileSize?: number;
+    fileType?: string;
+    description?: string;
+    expectedVersion?: number;
+  },
+  token: string,
+  options?: { signal?: AbortSignal },
+): Promise<DeliverableApi> {
+  const res = await apiFetchWithAuth(
+    undefined,
+    `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/milestones/${milestoneIndex}/deliverables/${encodeURIComponent(deliverableId)}/replace`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(input),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    },
+    token,
+  );
+  if (!res.ok) throw await parseApiError(res, `Could not replace deliverable (HTTP ${res.status})`);
   return (await res.json()) as DeliverableApi;
 }
 
@@ -1327,13 +2272,13 @@ export async function fetchMilestoneDeliverables(
   milestoneId: string,
   token: string,
 ): Promise<DeliverableApi[]> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/milestones/${encodeURIComponent(milestoneId)}/deliverables`,
     { headers: { Authorization: `Bearer ${token}` } },
     token,
   );
-  if (!res.ok) throw new Error(`Could not load deliverables (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load deliverables (HTTP ${res.status})`);
   return (await res.json()) as DeliverableApi[];
 }
 
@@ -1343,13 +2288,13 @@ export async function fetchJobMilestoneDeliverables(
   milestoneIndex: number,
   token: string,
 ): Promise<DeliverableApi[]> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/milestones/${milestoneIndex}/deliverables`,
     { headers: { Authorization: `Bearer ${token}` } },
     token,
   );
-  if (!res.ok) throw new Error(`Could not load deliverables (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not load deliverables (HTTP ${res.status})`);
   return (await res.json()) as DeliverableApi[];
 }
 
@@ -1363,9 +2308,13 @@ export interface UserProfileApi {
   displayName?: string | null;
   bio?: string | null;
   email?: string | null;
+  emailVerifiedAt?: string | null;
   notifyOnDispute?: boolean;
   notifyOnRelease?: boolean;
   notifyOnRefund?: boolean;
+  notifyOnProposal?: boolean;
+  notifyOnAssignment?: boolean;
+  notifyOnCancellation?: boolean;
 }
 
 export interface UpdateUserProfileInput {
@@ -1375,6 +2324,9 @@ export interface UpdateUserProfileInput {
   notifyOnDispute?: boolean;
   notifyOnRelease?: boolean;
   notifyOnRefund?: boolean;
+  notifyOnProposal?: boolean;
+  notifyOnAssignment?: boolean;
+  notifyOnCancellation?: boolean;
 }
 
 /** Read a public profile (and, for the owner, the notification preferences). */
@@ -1382,9 +2334,9 @@ export async function fetchUserProfile(
   address: string,
   signal?: AbortSignal,
 ): Promise<UserProfileApi | null> {
-  const res = await fetch(`${API_BASE_URL}/api/users/${encodeURIComponent(address)}`, { signal });
+  const res = await apiFetch(`${API_BASE_URL}/api/users/${encodeURIComponent(address)}`, { signal });
   if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`Could not fetch user profile (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not fetch user profile (HTTP ${res.status})`);
   return (await res.json()) as UserProfileApi;
 }
 
@@ -1393,7 +2345,7 @@ export async function updateUserProfile(
   input: UpdateUserProfileInput,
   token: string,
 ): Promise<UserProfileApi> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/users/me`,
     {
@@ -1406,7 +2358,7 @@ export async function updateUserProfile(
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not update profile (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not update profile (HTTP ${res.status})`);
   return (await res.json()) as UserProfileApi;
 }
 
@@ -1416,7 +2368,7 @@ export async function verifyJob(
   data: { isVerified: boolean; verificationSource?: string | null },
   token: string,
 ): Promise<JobApi> {
-  const res = await fetchWithAuth(
+  const res = await apiFetchWithAuth(
     undefined,
     `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/verify`,
     {
@@ -1429,8 +2381,66 @@ export async function verifyJob(
     },
     token,
   );
-  if (!res.ok) throw new Error(`Could not update verification status (HTTP ${res.status})`);
+  if (!res.ok) throw await parseApiError(res, `Could not update verification status (HTTP ${res.status})`);
   return (await res.json()) as JobApi;
+}
+
+/** One open dispute returned by the arbitrator work queue (#528). */
+export interface ArbitratorQueueItemApi {
+  id: string;
+  onChainId: string | number | null;
+  jobId: string;
+  raisedByAddress: string;
+  reason: string;
+  status: string;
+  createdAt: string;
+  activeApprovalCount: number;
+  callerHasApproved: boolean;
+  job: {
+    id: string;
+    title: string;
+    escrowId: string | number | null;
+    asset: string;
+    totalAmount: string | number;
+    status: string;
+    client?: { stellarAddress: string; displayName?: string | null } | null;
+    freelancer?: { stellarAddress: string; displayName?: string | null } | null;
+  };
+}
+
+export interface ArbitratorQueueResponseApi {
+  data: ArbitratorQueueItemApi[];
+  pagination: {
+    total: number;
+    page: number;
+    limit: number;
+    totalPages: number;
+    hasMore: boolean;
+  };
+  panelVersion: number | null;
+  threshold: number | null;
+}
+
+/** Fetch open disputes assigned to the active arbitrator panel (#528). */
+export async function fetchArbitratorQueue(
+  publicKey: string,
+  options: { status?: "RAISED" | "UNDER_REVIEW"; page?: number; limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<ArbitratorQueueResponseApi> {
+  const params = new URLSearchParams();
+  if (options.status) params.set("status", options.status);
+  if (options.page) params.set("page", String(options.page));
+  if (options.limit) params.set("limit", String(options.limit));
+  const qs = params.toString();
+  const res = await apiFetchWithAuth(
+    publicKey,
+    `${API_BASE_URL}/api/disputes/queue${qs ? `?${qs}` : ""}`,
+    { signal },
+  );
+  if (!res.ok) {
+    throw await parseApiError(res, `Could not load arbitrator queue (HTTP ${res.status})`);
+  }
+  return (await res.json()) as ArbitratorQueueResponseApi;
 }
 
 

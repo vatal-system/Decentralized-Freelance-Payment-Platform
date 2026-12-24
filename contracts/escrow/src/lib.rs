@@ -9,6 +9,8 @@
 //!         ↘ Cancelled (via cancel, before funding)
 //!                  ↘ Disputed → Completed (via dispute contract)
 //!                  ↘ Refunded (via reclaim_expired)
+//!                  ↘ Refunded (via reclaim_milestone, once the last
+//!                              outstanding milestone has been reclaimed)
 //!
 //! # Contributor Notes
 //! - All token transfers use the Stellar Asset Contract (SAC) interface.
@@ -17,7 +19,13 @@
 //! - `resolve` is callable only by the dispute contract registered in `init`.
 //! - Rotating the dispute contract is two-step and timelocked: `set_dispute_contract`
 //!   proposes, `apply_dispute_contract` applies after the timelock.
-//! - The admin can upgrade the contract bytecode in place with `set_code`; the
+//! - Once the admin allowlists a token with `set_allowed_token`, `create` and
+//!   `fund` accept only listed tokens. Only standard SEP-41 / Stellar Asset
+//!   Contract tokens belong on the list: `fund` also rejects a fee-on-transfer
+//!   token by checking the balance it received.
+//! - Upgrading the bytecode is two-step and timelocked: `set_code` stages the new
+//!   WASM hash, `apply_code_upgrade` switches to it after
+//!   [`CODE_UPGRADE_TIMELOCK_SECONDS`], and `cancel_code_upgrade` drops it. The
 //!   contract address and all storage (escrows, balances held) are preserved.
 //! - Persistent and instance storage entries are TTL-extended on every mutation
 //!   and on reads, so live escrows do not fall out of the ledger.
@@ -45,6 +53,9 @@ const TTL_THRESHOLD: u32 = 30 * DAY_IN_LEDGERS;
 const TTL_EXTEND_TO: u32 = 90 * DAY_IN_LEDGERS;
 /// Default seconds after a dispute is opened before the client can reclaim.
 const DEFAULT_DISPUTE_TIMEOUT_SECONDS: u64 = 7 * 24 * 60 * 60;
+/// Grace period after the dispute deadline before the freelancer can settle a
+/// stalled dispute with `claim_stalled_dispute`.
+pub const STALLED_DISPUTE_GRACE_SECONDS: u64 = 7 * 24 * 60 * 60;
 /// Longest accepted escrow lifetime, measured from creation: 365 days.
 ///
 /// `reclaim_expired` is the client's only way back to the funds without a
@@ -53,6 +64,9 @@ const DEFAULT_DISPUTE_TIMEOUT_SECONDS: u64 = 7 * 24 * 60 * 60;
 /// deposited funds until a dispute is raised, so `create` caps the distance
 /// between the current ledger time and the requested deadline.
 pub const MAX_ESCROW_DURATION_SECONDS: u64 = 365 * 24 * 60 * 60;
+/// Longest dispute timelock an admin can configure. Bounding it keeps the
+/// deadline arithmetic in `open_dispute` from overflowing.
+pub const MAX_DISPUTE_TIMEOUT_SECONDS: u64 = MAX_ESCROW_DURATION_SECONDS;
 /// Maximum number of milestones per escrow. Keeps every loop within the
 /// Soroban CPU budget and prevents `resolve`/`remaining` from being blocked
 /// by an unbounded list. Must match the cap enforced by the frontend.
@@ -65,6 +79,16 @@ const STRKEY_LEN: u32 = 56;
 /// Seconds a proposed dispute-contract rotation must wait before it can be
 /// applied. Gives participants notice to inspect the new contract or exit.
 pub const DISPUTE_CONTRACT_TIMELOCK_SECONDS: u64 = 2 * 24 * 60 * 60;
+/// Seconds a proposed bytecode upgrade must wait before it can be applied. Gives
+/// users time to notice it on-chain, pause activity or exit, and gives the admin
+/// time to cancel a mistaken or unauthorised proposal.
+pub const CODE_UPGRADE_TIMELOCK_SECONDS: u64 = 2 * 24 * 60 * 60;
+/// Default anti-griefing bond withheld from the dispute initiator (0 = off).
+pub const DEFAULT_DISPUTE_BOND: i128 = 0;
+/// Default maximum number of concurrently open disputes per address
+/// (0 = unlimited). Existing deployments keep this default until the admin
+/// changes it with `set_max_active_disputes`.
+pub const DEFAULT_MAX_ACTIVE_DISPUTES: u32 = 5;
 
 // ---------------------------------------------------------------------------
 // Data types
@@ -82,6 +106,29 @@ pub enum DataKey {
     DisputeDeadline(u64),
     /// A proposed dispute contract and the timestamp it becomes applicable.
     PendingDisputeContract,
+    /// Refundable bond (token base units) required to open a dispute.
+    DisputeBondAmount,
+    /// Maximum concurrently open disputes per initiator address (0 = unlimited).
+    MaxActiveDisputes,
+    /// Number of currently open disputes initiated by an address.
+    ActiveDisputeCount(Address),
+    /// Address that paid the dispute bond for an escrow.
+    DisputeInitiator(u64),
+    /// Bond amount currently escrowed for an escrow (0 when none/forfeited).
+    DisputeBond(u64),
+    /// The only address `init` accepts as admin, set by the constructor.
+    ExpectedAdmin,
+    /// Address a pending admin transfer is waiting on.
+    PendingAdmin,
+    /// Set once the admin has allowlisted a token. From then on `create` and
+    /// `fund` accept only allowlisted tokens (see `set_allowed_token`).
+    TokenAllowlistActive,
+    /// Whether a token address is on the allowlist.
+    AllowedToken(Address),
+    /// A proposed bytecode upgrade and the timestamp it becomes applicable.
+    PendingCodeUpgrade,
+    /// Amount of a milestone returned to the client, by (escrow id, index).
+    MilestoneRefund(u64, u32),
 }
 
 /// A queued dispute-contract rotation awaiting its timelock.
@@ -90,6 +137,15 @@ pub enum DataKey {
 pub struct PendingDisputeContract {
     pub new_contract: Address,
     /// Unix timestamp at (or after) which the rotation may be applied.
+    pub effective_at: u64,
+}
+
+/// A queued bytecode upgrade awaiting its timelock.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingCodeUpgrade {
+    pub new_wasm_hash: BytesN<32>,
+    /// Unix timestamp at (or after) which the upgrade may be applied.
     pub effective_at: u64,
 }
 
@@ -126,12 +182,66 @@ pub struct MilestoneReleased {
     pub amount: i128,
 }
 
+/// The client reclaimed the unreleased remainder of one overdue milestone.
+///
+/// `amount` is the remainder refunded by this call (the milestone's `amount`
+/// minus whatever had already been released), not the milestone's full amount.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MilestoneReclaimed {
+    #[topic]
+    pub escrow_id: u64,
+    pub index: u32,
+    pub amount: i128,
+}
+
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DisputeOpened {
     #[topic]
     pub escrow_id: u64,
     pub initiator: Address,
+    pub bond_amount: i128,
+}
+
+/// Admin changed the dispute bond requirement.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeBondUpdated {
+    #[topic]
+    pub admin: Address,
+    pub old_bond: i128,
+    pub new_bond: i128,
+}
+
+/// Admin changed the per-address active-dispute limit.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeLimitUpdated {
+    #[topic]
+    pub admin: Address,
+    pub old_limit: u32,
+    pub new_limit: u32,
+}
+
+/// A dispute bond was returned to its initiator on resolution or timeout.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeBondRefunded {
+    #[topic]
+    pub escrow_id: u64,
+    pub initiator: Address,
+    pub amount: i128,
+}
+
+/// A dispute bond was forfeited to an admin-chosen recipient (frivolous dispute).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeBondForfeited {
+    #[topic]
+    pub escrow_id: u64,
+    pub recipient: Address,
+    pub amount: i128,
 }
 
 #[contractevent]
@@ -143,12 +253,45 @@ pub struct Resolved {
     pub freelancer_share: i128,
 }
 
+/// A single milestone was settled as part of `resolve` or
+/// `claim_stalled_dispute`.
+///
+/// Emitted once per unreleased milestone before [`Resolved`], reporting how
+/// much had already been released (`released_before`) and the remaining amount
+/// settled by this call (`settled`).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MilestoneSettled {
+    #[topic]
+    pub escrow_id: u64,
+    pub index: u32,
+    pub released_before: i128,
+    pub settled: i128,
+}
+
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Refunded {
     #[topic]
     pub escrow_id: u64,
     pub client: Address,
+    pub amount: i128,
+}
+
+/// A single milestone's outstanding remainder was refunded to the client as
+/// part of a terminal escrow refund (`reclaim_expired` or
+/// `reclaim_after_dispute_timeout`).
+///
+/// Emitted once per unreleased milestone, before the aggregate [`Refunded`]
+/// event, so indexers can mirror per-milestone settlement without inferring it
+/// from the job-level status. `amount` is the remainder refunded for this
+/// milestone (`amount - released_amount`).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MilestoneRefunded {
+    #[topic]
+    pub escrow_id: u64,
+    pub index: u32,
     pub amount: i128,
 }
 
@@ -203,6 +346,91 @@ pub struct DisputeContractCancelled {
     pub cancelled_contract: Address,
 }
 
+/// Admin changed the dispute timelock applied to future disputes.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeTimeoutUpdated {
+    #[topic]
+    pub admin: Address,
+    pub old_timeout: u64,
+    pub new_timeout: u64,
+}
+
+/// Admin added a token to, or removed it from, the escrow token allowlist
+/// (see `docs/EVENTS.md`). Emitted only when the listing actually changes.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TokenAllowlistUpdated {
+    #[topic]
+    pub admin: Address,
+    pub token: Address,
+    pub allowed: bool,
+}
+
+/// Admin proposed a bytecode upgrade; it takes effect only after the timelock,
+/// via `apply_code_upgrade` (see `docs/EVENTS.md`).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CodeUpgradeProposed {
+    #[topic]
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
+    pub effective_at: u64,
+}
+
+/// Admin cancelled a pending bytecode upgrade (see `docs/EVENTS.md`).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CodeUpgradeCancelled {
+    #[topic]
+    pub admin: Address,
+    pub cancelled_wasm_hash: BytesN<32>,
+}
+
+/// Admin proposed a new admin; it takes effect only once the proposed address
+/// accepts (see `docs/EVENTS.md`).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferProposed {
+    #[topic]
+    pub admin: Address,
+    pub pending_admin: Address,
+}
+
+/// The proposed admin accepted and took over from the old admin.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferAccepted {
+    #[topic]
+    pub old_admin: Address,
+    pub new_admin: Address,
+}
+
+/// Admin cancelled a pending admin transfer.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferCancelled {
+    #[topic]
+    pub admin: Address,
+    pub pending_admin: Address,
+}
+
+/// Admin paused escrow operations.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Paused {
+    #[topic]
+    pub admin: Address,
+}
+
+/// Admin resumed escrow operations.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Unpaused {
+    #[topic]
+    pub admin: Address,
+}
+
 /// Admin upgraded the contract bytecode in place (see `docs/EVENTS.md`).
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -221,6 +449,14 @@ pub struct EscrowContract;
 
 #[contractimpl]
 impl EscrowContract {
+    /// Runs inside the deploy transaction and records who may call `init`, so
+    /// nobody else can claim a freshly deployed contract in between.
+    pub fn __constructor(env: Env, admin: Address) {
+        env.storage()
+            .instance()
+            .set(&DataKey::ExpectedAdmin, &admin);
+    }
+
     /// One-time initialization.
     ///
     /// - `admin`            – address allowed to rotate the dispute contract.
@@ -231,6 +467,10 @@ impl EscrowContract {
         admin.require_auth();
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(EscrowError::AlreadyInitialized);
+        }
+        let expected: Option<Address> = env.storage().instance().get(&DataKey::ExpectedAdmin);
+        if expected != Some(admin.clone()) {
+            return Err(EscrowError::Unauthorized);
         }
         Self::validate_dispute_contract(&env, &admin, &dispute_contract)?;
         env.storage().instance().set(&DataKey::Admin, &admin);
@@ -253,13 +493,186 @@ impl EscrowContract {
             .get(&DataKey::Admin)
             .ok_or(EscrowError::NotInitialized)?;
         admin.require_auth();
-        if timeout_seconds == 0 {
+        if timeout_seconds == 0 || timeout_seconds > MAX_DISPUTE_TIMEOUT_SECONDS {
             return Err(EscrowError::InvalidDisputeTimeout);
         }
+        let old_timeout: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::DisputeTimeoutSeconds)
+            .unwrap_or(DEFAULT_DISPUTE_TIMEOUT_SECONDS);
         env.storage()
             .instance()
             .set(&DataKey::DisputeTimeoutSeconds, &timeout_seconds);
         Self::extend_instance(&env);
+
+        DisputeTimeoutUpdated {
+            admin,
+            old_timeout,
+            new_timeout: timeout_seconds,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Set the refundable dispute bond in token base units. Admin only.
+    /// A zero bond disables the bond requirement.
+    pub fn set_dispute_bond(env: Env, bond_amount: i128) -> Result<(), EscrowError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        admin.require_auth();
+        if bond_amount < 0 {
+            return Err(EscrowError::InvalidDisputeBond);
+        }
+        let old_bond: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::DisputeBondAmount)
+            .unwrap_or(DEFAULT_DISPUTE_BOND);
+        env.storage()
+            .instance()
+            .set(&DataKey::DisputeBondAmount, &bond_amount);
+        Self::extend_instance(&env);
+        DisputeBondUpdated {
+            admin,
+            old_bond,
+            new_bond: bond_amount,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Set the maximum number of concurrently open disputes per address.
+    /// Admin only. Zero disables the limit.
+    pub fn set_max_active_disputes(env: Env, limit: u32) -> Result<(), EscrowError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        admin.require_auth();
+        let old_limit: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxActiveDisputes)
+            .unwrap_or(DEFAULT_MAX_ACTIVE_DISPUTES);
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxActiveDisputes, &limit);
+        Self::extend_instance(&env);
+        DisputeLimitUpdated {
+            admin,
+            old_limit,
+            new_limit: limit,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Add a token to, or remove it from, the escrow token allowlist. Admin only.
+    ///
+    /// The allowlist starts inactive, so a deployment upgraded from an earlier
+    /// version keeps accepting tokens until the admin configures it. The first
+    /// call that allows a token activates it; from then on `create` and `fund`
+    /// return `UnsupportedToken` for any token that is not listed. It stays
+    /// active when the last token is removed, so emptying the list blocks new
+    /// escrows instead of reopening them. Funds already held are unaffected:
+    /// release, resolve and reclaim never consult the allowlist.
+    ///
+    /// Only standard SEP-41 tokens (in practice Stellar Asset Contracts such as
+    /// USDC and native XLM) belong on the list. The escrow moves exact nominal
+    /// amounts, so rebasing, reentrant or otherwise non-standard tokens must
+    /// stay off it; `fund` also measures the balance change and rejects a
+    /// fee-on-transfer token. The token must be a contract address other than
+    /// this contract, otherwise `UnsupportedToken`.
+    pub fn set_allowed_token(env: Env, token: Address, allowed: bool) -> Result<(), EscrowError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        admin.require_auth();
+        if token == env.current_contract_address() || !Self::is_contract_address(&env, &token) {
+            return Err(EscrowError::UnsupportedToken);
+        }
+        let key = DataKey::AllowedToken(token.clone());
+        let was_allowed: bool = env.storage().instance().get(&key).unwrap_or(false);
+        if allowed {
+            env.storage().instance().set(&key, &true);
+            env.storage()
+                .instance()
+                .set(&DataKey::TokenAllowlistActive, &true);
+        } else {
+            env.storage().instance().remove(&key);
+        }
+        Self::extend_instance(&env);
+        if was_allowed != allowed {
+            TokenAllowlistUpdated {
+                admin,
+                token,
+                allowed,
+            }
+            .publish(&env);
+        }
+        Ok(())
+    }
+
+    /// Whether `create` and `fund` currently accept `token`: true for a listed
+    /// token, and for every token while the allowlist is still inactive.
+    pub fn is_token_allowed(env: Env, token: Address) -> bool {
+        Self::token_is_accepted(&env, &token)
+    }
+
+    /// Whether the token allowlist is enforced (see [`set_allowed_token`]).
+    pub fn token_allowlist_active(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::TokenAllowlistActive)
+            .unwrap_or(false)
+    }
+
+    /// Forfeit the dispute bond of a `Disputed` escrow to `recipient` (admin
+    /// only). Used when a dispute is deemed frivolous: the bond is distributed
+    /// instead of refunded, and the later resolve/timeout still decrements the
+    /// initiator's active-dispute count without paying the bond twice.
+    pub fn forfeit_dispute_bond(
+        env: Env,
+        escrow_id: u64,
+        recipient: Address,
+    ) -> Result<(), EscrowError> {
+        Self::require_not_paused(&env)?;
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        admin.require_auth();
+        let escrow = Self::load(&env, escrow_id)?;
+        if escrow.status != EscrowStatus::Disputed {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let bond = Self::load_dispute_bond(&env, escrow_id);
+        if bond <= 0 {
+            return Err(EscrowError::NoDisputeBond);
+        }
+        // Effect before interaction: zero the recorded bond.
+        let bond_key = DataKey::DisputeBond(escrow_id);
+        env.storage().persistent().remove(&bond_key);
+        Self::extend_instance(&env);
+        token::Client::new(&env, &escrow.token).transfer(
+            &env.current_contract_address(),
+            &recipient,
+            &bond,
+        );
+        DisputeBondForfeited {
+            escrow_id,
+            recipient,
+            amount: bond,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -366,13 +779,17 @@ impl EscrowContract {
         Ok(())
     }
 
-    /// Upgrade the contract to a new WASM binary. Admin only.
+    /// Step 1 of a two-step upgrade: stage new WASM bytecode. Admin only.
+    ///
+    /// Nothing changes yet. The upgrade can be applied with
+    /// [`apply_code_upgrade`] once [`CODE_UPGRADE_TIMELOCK_SECONDS`] have
+    /// passed, and cancelled any time before then with [`cancel_code_upgrade`].
+    /// Proposing again replaces any pending proposal and restarts the timelock.
     ///
     /// `new_wasm_hash` must be the hash of bytecode already installed on the
-    /// network (`stellar contract install`); the host traps if it is unknown. The
-    /// contract address, instance and persistent storage are kept, so active
-    /// escrows and the funds they hold survive the upgrade. The new code takes
-    /// effect from the next invocation, not within this call.
+    /// network (`stellar contract install`); the host traps on apply if it is
+    /// unknown. Emits `CodeUpgradeProposed` with the hash and the time it
+    /// becomes applicable, and [`pending_code_upgrade`] reads it back.
     ///
     /// The admin should be a multisig account: this entry point controls all
     /// held funds. Pausing first (`pause`) is advisable for a non-trivial upgrade.
@@ -383,13 +800,178 @@ impl EscrowContract {
             .get(&DataKey::Admin)
             .ok_or(EscrowError::NotInitialized)?;
         admin.require_auth();
+        let effective_at = env
+            .ledger()
+            .timestamp()
+            .checked_add(CODE_UPGRADE_TIMELOCK_SECONDS)
+            .ok_or(EscrowError::Overflow)?;
+        env.storage().instance().set(
+            &DataKey::PendingCodeUpgrade,
+            &PendingCodeUpgrade {
+                new_wasm_hash: new_wasm_hash.clone(),
+                effective_at,
+            },
+        );
+        Self::extend_instance(&env);
+
+        CodeUpgradeProposed {
+            admin,
+            new_wasm_hash,
+            effective_at,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Step 2 of a two-step upgrade: switch to the staged bytecode once the
+    /// timelock has elapsed. Admin only.
+    ///
+    /// The contract address, instance and persistent storage are kept, so active
+    /// escrows and the funds they hold survive the upgrade. The new code takes
+    /// effect from the next invocation, not within this call. Fails with
+    /// `NoPendingCodeUpgrade` when nothing is staged and with
+    /// `CodeUpgradeTimelockActive` before `effective_at`.
+    pub fn apply_code_upgrade(env: Env) -> Result<(), EscrowError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        admin.require_auth();
+        let pending: PendingCodeUpgrade = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingCodeUpgrade)
+            .ok_or(EscrowError::NoPendingCodeUpgrade)?;
+        if env.ledger().timestamp() < pending.effective_at {
+            return Err(EscrowError::CodeUpgradeTimelockActive);
+        }
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingCodeUpgrade);
         env.deployer()
-            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash.clone()));
+            .update_current_contract(ContractExecutable::Wasm(pending.new_wasm_hash.clone()));
         Self::extend_instance(&env);
 
         CodeUpdated {
             admin,
-            new_wasm_hash,
+            new_wasm_hash: pending.new_wasm_hash,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Cancel a pending bytecode upgrade. Admin only.
+    pub fn cancel_code_upgrade(env: Env) -> Result<(), EscrowError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        admin.require_auth();
+        let pending: PendingCodeUpgrade = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingCodeUpgrade)
+            .ok_or(EscrowError::NoPendingCodeUpgrade)?;
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingCodeUpgrade);
+        Self::extend_instance(&env);
+
+        CodeUpgradeCancelled {
+            admin,
+            cancelled_wasm_hash: pending.new_wasm_hash,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Read the pending bytecode upgrade, if any (view).
+    pub fn pending_code_upgrade(env: Env) -> Option<PendingCodeUpgrade> {
+        env.storage().instance().get(&DataKey::PendingCodeUpgrade)
+    }
+
+    /// Current admin (view). Fails on an uninitialized instance.
+    pub fn admin(env: Env) -> Result<Address, EscrowError> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)
+    }
+
+    /// Address a pending admin transfer is waiting on, if any (view).
+    pub fn pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    /// Step 1 of a two-step admin transfer: propose a new admin. Current admin
+    /// only. Proposing again replaces any earlier pending address.
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), EscrowError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        admin.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+        Self::extend_instance(&env);
+
+        AdminTransferProposed {
+            admin,
+            pending_admin: new_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Step 2: the proposed admin accepts and becomes the admin. The old admin
+    /// loses its privileges immediately.
+    pub fn accept_admin(env: Env) -> Result<(), EscrowError> {
+        let old_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        let new_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(EscrowError::NoPendingAdmin)?;
+        new_admin.require_auth();
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        Self::extend_instance(&env);
+
+        AdminTransferAccepted {
+            old_admin,
+            new_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Cancel a pending admin transfer. Current admin only.
+    pub fn cancel_admin_transfer(env: Env) -> Result<(), EscrowError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        admin.require_auth();
+        let pending_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(EscrowError::NoPendingAdmin)?;
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        Self::extend_instance(&env);
+
+        AdminTransferCancelled {
+            admin,
+            pending_admin,
         }
         .publish(&env);
         Ok(())
@@ -405,6 +987,8 @@ impl EscrowContract {
         admin.require_auth();
         env.storage().instance().set(&DataKey::Paused, &true);
         Self::extend_instance(&env);
+
+        Paused { admin }.publish(&env);
         Ok(())
     }
 
@@ -417,6 +1001,8 @@ impl EscrowContract {
         admin.require_auth();
         env.storage().instance().set(&DataKey::Paused, &false);
         Self::extend_instance(&env);
+
+        Unpaused { admin }.publish(&env);
         Ok(())
     }
 
@@ -433,7 +1019,9 @@ impl EscrowContract {
     /// - `client`     – party funding the job
     /// - `freelancer` – party delivering the work
     /// - `token`      – SAC-compatible token address (e.g. USDC)
-    /// - `milestones` – ordered list of milestones; each amount must be > 0
+    /// - `milestones` – ordered list of milestones; each amount must be > 0 and
+    ///   each deadline either `0` (none) or in `(now, expiry]`, otherwise
+    ///   `InvalidMilestoneDeadline`
     /// - `expiry`     – unix timestamp safety deadline, must be in the future and
     ///   no more than [`MAX_ESCROW_DURATION_SECONDS`] (365 days) ahead. Both
     ///   bounds fail with `InvalidExpiry`.
@@ -449,6 +1037,9 @@ impl EscrowContract {
     ) -> Result<u64, EscrowError> {
         Self::require_not_paused(&env)?;
         client.require_auth();
+        if !Self::token_is_accepted(&env, &token) {
+            return Err(EscrowError::UnsupportedToken);
+        }
 
         if milestones.is_empty() {
             return Err(EscrowError::InvalidMilestones);
@@ -477,6 +1068,7 @@ impl EscrowContract {
             if m.amount <= 0 {
                 return Err(EscrowError::ZeroAmount);
             }
+            Self::validate_milestone_deadline(now, expiry, m.deadline)?;
             total_amount = total_amount
                 .checked_add(m.amount)
                 .ok_or(EscrowError::Overflow)?;
@@ -508,8 +1100,9 @@ impl EscrowContract {
     /// Replace the milestone breakdown while the escrow is still unfunded.
     ///
     /// Only allowed in `Created` state (before any money moves) and only for the
-    /// client. Re-runs the same validation as [`create`] and recomputes the
-    /// stored `total_amount`.
+    /// client. Re-runs the same validation as [`create`] (including milestone
+    /// deadlines against the stored `expiry`) and recomputes the stored
+    /// `total_amount`.
     pub fn update_milestones(
         env: Env,
         escrow_id: u64,
@@ -535,11 +1128,13 @@ impl EscrowContract {
             return Err(EscrowError::TooManyMilestones);
         }
 
+        let now = env.ledger().timestamp();
         let mut total_amount: i128 = 0;
         for m in milestones.iter() {
             if m.amount <= 0 {
                 return Err(EscrowError::ZeroAmount);
             }
+            Self::validate_milestone_deadline(now, escrow.expiry, m.deadline)?;
             total_amount = total_amount
                 .checked_add(m.amount)
                 .ok_or(EscrowError::Overflow)?;
@@ -605,6 +1200,10 @@ impl EscrowContract {
         if env.ledger().timestamp() >= escrow.expiry {
             return Err(EscrowError::InvalidExpiry);
         }
+        // A token removed from the allowlist after `create` cannot be funded.
+        if !Self::token_is_accepted(&env, &escrow.token) {
+            return Err(EscrowError::UnsupportedToken);
+        }
 
         // Effects before interaction.
         escrow.status = EscrowStatus::Active;
@@ -612,11 +1211,13 @@ impl EscrowContract {
 
         // Interaction: move the full amount into this contract.
         let contract = env.current_contract_address();
-        token::Client::new(&env, &escrow.token).transfer(
-            &escrow.client,
-            &contract,
-            &escrow.total_amount,
-        );
+        let token = token::Client::new(&env, &escrow.token);
+        let before = token.balance(&contract);
+        token.transfer(&escrow.client, &contract, &escrow.total_amount);
+        // A fee-on-transfer token would leave the escrow underfunded.
+        if token.balance(&contract).checked_sub(before) != Some(escrow.total_amount) {
+            return Err(EscrowError::UnsupportedToken);
+        }
 
         Funded {
             client: escrow.client.clone(),
@@ -767,6 +1368,31 @@ impl EscrowContract {
             return Err(EscrowError::Unauthorized);
         }
 
+        // Anti-griefing limit (#520): count currently open disputes initiated by
+        // this address (0 = unlimited). Checked before any state change.
+        let limit: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxActiveDisputes)
+            .unwrap_or(DEFAULT_MAX_ACTIVE_DISPUTES);
+        let active = Self::load_active_count(&env, &initiator);
+        if limit > 0 && active >= limit {
+            return Err(EscrowError::DisputeLimitReached);
+        }
+
+        // Refundable bond (#520): check balance before effects, then move the
+        // bond into escrow alongside the frozen milestone funds.
+        let bond: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::DisputeBondAmount)
+            .unwrap_or(DEFAULT_DISPUTE_BOND);
+        let token = token::Client::new(&env, &escrow.token);
+        if bond > 0 && token.balance(&initiator) < bond {
+            return Err(EscrowError::InsufficientDisputeBond);
+        }
+
+        // Effects before interactions.
         escrow.status = EscrowStatus::Disputed;
         Self::save(&env, escrow_id, &escrow);
 
@@ -789,9 +1415,17 @@ impl EscrowContract {
             .persistent()
             .extend_ttl(&deadline_key, TTL_THRESHOLD, TTL_EXTEND_TO);
 
+        Self::store_dispute_bond(&env, escrow_id, &initiator, bond);
+        Self::set_active_count(&env, &initiator, active + 1)?;
+
+        if bond > 0 {
+            token.transfer(&initiator, env.current_contract_address(), &bond);
+        }
+
         DisputeOpened {
             escrow_id,
             initiator,
+            bond_amount: bond,
         }
         .publish(&env);
         Ok(())
@@ -819,18 +1453,38 @@ impl EscrowContract {
         }
 
         let unreleased = Self::remaining(&escrow)?;
+        let (initiator, bond) = Self::take_dispute_bond(&env, escrow_id);
+        Self::release_active_count(&env, &initiator);
 
-        // Effects before interaction.
+        // Effects before interaction: settle every unreleased milestone so no
+        // milestone looks payable after the terminal refund.
+        let refunded_milestones = Self::settle_refunded_milestones(&mut escrow)?;
+        Self::record_refunds(&env, escrow_id, &refunded_milestones);
         escrow.status = EscrowStatus::Refunded;
         Self::save(&env, escrow_id, &escrow);
 
+        let contract = env.current_contract_address();
+        let token = token::Client::new(&env, &escrow.token);
         if unreleased > 0 {
-            let contract = env.current_contract_address();
-            token::Client::new(&env, &escrow.token).transfer(
-                &contract,
-                &escrow.client,
-                &unreleased,
-            );
+            token.transfer(&contract, &escrow.client, &unreleased);
+        }
+        if bond > 0 {
+            token.transfer(&contract, &initiator, &bond);
+            DisputeBondRefunded {
+                escrow_id,
+                initiator,
+                amount: bond,
+            }
+            .publish(&env);
+        }
+
+        for (index, amount) in refunded_milestones.iter() {
+            MilestoneRefunded {
+                escrow_id,
+                index,
+                amount,
+            }
+            .publish(&env);
         }
 
         Refunded {
@@ -863,11 +1517,50 @@ impl EscrowContract {
             .ok_or(EscrowError::NotInitialized)?;
         dispute_contract.require_auth();
 
-        let mut escrow = Self::load(&env, escrow_id)?;
+        let escrow = Self::load(&env, escrow_id)?;
         if escrow.status != EscrowStatus::Disputed {
             return Err(EscrowError::InvalidStatus);
         }
         validate_resolution_split(Self::remaining(&escrow)?, client_share, freelancer_share)?;
+        Self::settle(&env, escrow_id, escrow, client_share, freelancer_share)
+    }
+
+    /// Default settlement for a dispute nobody ever ruled on: the funds still
+    /// held are split equally, the odd unit going to the freelancer.
+    ///
+    /// Freelancer only, and only once [`STALLED_DISPUTE_GRACE_SECONDS`] have
+    /// passed after the dispute deadline. Until then, and afterwards until this
+    /// is called, the client can still use `reclaim_after_dispute_timeout`.
+    pub fn claim_stalled_dispute(env: Env, escrow_id: u64) -> Result<(), EscrowError> {
+        Self::require_not_paused(&env)?;
+        let escrow = Self::load(&env, escrow_id)?;
+        escrow.freelancer.require_auth();
+        if escrow.status != EscrowStatus::Disputed {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let claimable_after = Self::load_dispute_deadline(&env, escrow_id)
+            .ok_or(EscrowError::NotInitialized)?
+            .checked_add(STALLED_DISPUTE_GRACE_SECONDS)
+            .ok_or(EscrowError::Overflow)?;
+        if env.ledger().timestamp() <= claimable_after {
+            return Err(EscrowError::DisputeTimeoutNotReached);
+        }
+        let held = Self::remaining(&escrow)?;
+        let client_share = held / 2;
+        Self::settle(&env, escrow_id, escrow, client_share, held - client_share)
+    }
+
+    /// Distribute a `Disputed` escrow. The caller checks authority and shares.
+    fn settle(
+        env: &Env,
+        escrow_id: u64,
+        mut escrow: EscrowData,
+        client_share: i128,
+        freelancer_share: i128,
+    ) -> Result<(), EscrowError> {
+        let env = env.clone();
+        let (initiator, bond) = Self::take_dispute_bond(&env, escrow_id);
+        Self::release_active_count(&env, &initiator);
 
         // Effects before interaction: mark every milestone fully released and complete.
         for i in 0..escrow.milestones.len() {
@@ -875,6 +1568,19 @@ impl EscrowContract {
                 .milestones
                 .get(i)
                 .ok_or(EscrowError::MilestoneIndexOutOfBounds)?;
+            if !m.released {
+                // Published first: the overwrite below loses the prior amount.
+                MilestoneSettled {
+                    escrow_id,
+                    index: i,
+                    released_before: m.released_amount,
+                    settled: m
+                        .amount
+                        .checked_sub(m.released_amount)
+                        .ok_or(EscrowError::Overflow)?,
+                }
+                .publish(&env);
+            }
             m.released = true;
             m.released_amount = m.amount;
             escrow.milestones.set(i, m);
@@ -882,7 +1588,7 @@ impl EscrowContract {
         escrow.status = EscrowStatus::Completed;
         Self::save(&env, escrow_id, &escrow);
 
-        // Interaction: distribute.
+        // Interaction: distribute the milestone funds plus any refundable bond.
         let token = token::Client::new(&env, &escrow.token);
         let contract = env.current_contract_address();
         if client_share > 0 {
@@ -890,6 +1596,15 @@ impl EscrowContract {
         }
         if freelancer_share > 0 {
             token.transfer(&contract, &escrow.freelancer, &freelancer_share);
+        }
+        if bond > 0 {
+            token.transfer(&contract, &initiator, &bond);
+            DisputeBondRefunded {
+                escrow_id,
+                initiator,
+                amount: bond,
+            }
+            .publish(&env);
         }
 
         Resolved {
@@ -917,7 +1632,10 @@ impl EscrowContract {
 
         let unreleased = Self::remaining(&escrow)?;
 
-        // Effects before interaction.
+        // Effects before interaction: settle every unreleased milestone so no
+        // milestone looks payable after the terminal refund.
+        let refunded_milestones = Self::settle_refunded_milestones(&mut escrow)?;
+        Self::record_refunds(&env, escrow_id, &refunded_milestones);
         escrow.status = EscrowStatus::Refunded;
         Self::save(&env, escrow_id, &escrow);
 
@@ -930,6 +1648,15 @@ impl EscrowContract {
             );
         }
 
+        for (index, amount) in refunded_milestones.iter() {
+            MilestoneRefunded {
+                escrow_id,
+                index,
+                amount,
+            }
+            .publish(&env);
+        }
+
         Refunded {
             escrow_id,
             client: escrow.client.clone(),
@@ -937,6 +1664,104 @@ impl EscrowContract {
         }
         .publish(&env);
         Ok(())
+    }
+
+    /// Client reclaims the unreleased remainder of a single overdue milestone.
+    ///
+    /// A milestone carries its own `deadline` (unix seconds). Once that has
+    /// passed with the milestone still unpaid, the client can take back just
+    /// that milestone's remainder and leave the rest of the escrow running —
+    /// the per-milestone counterpart to [`reclaim_expired`], which cannot be
+    /// used while the escrow-level `expiry` is still in the future.
+    ///
+    /// Only `Active` escrows are eligible: `Created` holds no funds and
+    /// `Disputed` is frozen for the panel. The milestone must not already be
+    /// released, and its `deadline` must be a real one (`> 0`): a milestone
+    /// without a deadline can never be overdue, so `NotExpired` is returned for
+    /// that case too.
+    ///
+    /// # Partial-release protection
+    /// Only `amount - released_amount` is refunded, and the milestone is then
+    /// marked fully released, so the remainder can neither be paid out to the
+    /// freelancer later nor refunded a second time. If this settles the last
+    /// outstanding milestone the escrow moves to `Refunded` — the same terminal
+    /// state `reclaim_expired` uses — while funds already released stay with the
+    /// freelancer.
+    ///
+    /// [`reclaim_expired`]: EscrowContract::reclaim_expired
+    pub fn reclaim_milestone(
+        env: Env,
+        escrow_id: u64,
+        milestone_index: u32,
+    ) -> Result<(), EscrowError> {
+        Self::require_not_paused(&env)?;
+        let mut escrow = Self::load(&env, escrow_id)?;
+        escrow.client.require_auth();
+
+        if escrow.status != EscrowStatus::Active {
+            return Err(EscrowError::InvalidStatus);
+        }
+        if milestone_index >= escrow.milestones.len() {
+            return Err(EscrowError::MilestoneIndexOutOfBounds);
+        }
+
+        let mut milestone = escrow
+            .milestones
+            .get(milestone_index)
+            .ok_or(EscrowError::MilestoneIndexOutOfBounds)?;
+        if milestone.released {
+            return Err(EscrowError::MilestoneAlreadyReleased);
+        }
+        // A milestone with no deadline is never overdue; neither is one whose
+        // deadline has not passed yet (`ledger.timestamp() > deadline`, the same
+        // strict comparison `reclaim_expired` uses for the escrow expiry).
+        if milestone.deadline == 0 || env.ledger().timestamp() <= milestone.deadline {
+            return Err(EscrowError::NotExpired);
+        }
+
+        let amount = milestone
+            .amount
+            .checked_sub(milestone.released_amount)
+            .ok_or(EscrowError::Overflow)?;
+
+        // Effects before interaction: refund the remainder and retire the
+        // milestone, so neither the release nor a second reclaim can move this
+        // portion of the funds again.
+        milestone.released_amount = milestone.amount;
+        milestone.released = true;
+        escrow.milestones.set(milestone_index, milestone);
+
+        let all_settled = escrow.milestones.iter().all(|m| m.released);
+        if all_settled {
+            escrow.status = EscrowStatus::Refunded;
+        }
+        Self::save(&env, escrow_id, &escrow);
+
+        if amount > 0 {
+            Self::record_refund(&env, escrow_id, milestone_index, amount);
+            let contract = env.current_contract_address();
+            token::Client::new(&env, &escrow.token).transfer(&contract, &escrow.client, &amount);
+        }
+
+        MilestoneReclaimed {
+            escrow_id,
+            index: milestone_index,
+            amount,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Amount of a milestone returned to the client by a reclaim or a terminal
+    /// refund (view).
+    ///
+    /// A settled milestone always shows `released_amount == amount`, even when
+    /// the remainder went back to the client. The freelancer was paid
+    /// `released_amount` minus this value. Returns `0` for a milestone that was
+    /// never refunded.
+    pub fn refunded_amount(env: Env, escrow_id: u64, milestone_index: u32) -> i128 {
+        let key = DataKey::MilestoneRefund(escrow_id, milestone_index);
+        env.storage().persistent().get(&key).unwrap_or(0)
     }
 
     /// Read escrow state (view).
@@ -952,6 +1777,14 @@ impl EscrowContract {
     /// escape hatch (`reclaim_after_dispute_timeout`).
     pub fn dispute_deadline(env: Env, escrow_id: u64) -> Result<u64, EscrowError> {
         Self::load_dispute_deadline(&env, escrow_id).ok_or(EscrowError::NotFound)
+    }
+
+    /// Read the configured admin address (view).
+    pub fn get_admin(env: Env) -> Result<Address, EscrowError> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)
     }
 
     /// Read the configured dispute contract (view).
@@ -981,6 +1814,44 @@ impl EscrowContract {
             .unwrap_or(DEFAULT_DISPUTE_TIMEOUT_SECONDS))
     }
 
+    /// Read the configured refundable dispute bond in token base units (view).
+    pub fn dispute_bond(env: Env) -> Result<i128, EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        Ok(env
+            .storage()
+            .instance()
+            .get(&DataKey::DisputeBondAmount)
+            .unwrap_or(DEFAULT_DISPUTE_BOND))
+    }
+
+    /// Read the configured max concurrently open disputes per address (view).
+    pub fn max_active_disputes(env: Env) -> Result<u32, EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        Ok(env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxActiveDisputes)
+            .unwrap_or(DEFAULT_MAX_ACTIVE_DISPUTES))
+    }
+
+    /// Read how many disputes an address currently has open (view).
+    pub fn active_dispute_count(env: Env, address: Address) -> Result<u32, EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        Ok(Self::load_active_count(&env, &address))
+    }
+
+    /// Read the bond currently held for an escrow (view).
+    pub fn get_dispute_bond(env: Env, escrow_id: u64) -> Result<i128, EscrowError> {
+        Self::load(&env, escrow_id)?;
+        Ok(Self::load_dispute_bond(&env, escrow_id))
+    }
+
     // -----------------------------------------------------------------------
     // Internal helpers
     // -----------------------------------------------------------------------
@@ -988,6 +1859,32 @@ impl EscrowContract {
     /// Reject dispute-contract addresses that could never authorise `resolve`
     /// (accounts, the zero contract address) or that are privileged/self
     /// addresses (the admin, this escrow contract).
+    /// Whether `address` is a non-zero contract address (its strkey starts with 'C').
+    fn is_contract_address(env: &Env, address: &Address) -> bool {
+        let strkey = address.to_string();
+        if strkey.len() != STRKEY_LEN {
+            return false;
+        }
+        let mut buf = [0u8; STRKEY_LEN as usize];
+        strkey.copy_into_slice(&mut buf);
+        buf[0] == b'C' && *address != Address::from_str(env, ZERO_CONTRACT_STRKEY)
+    }
+
+    /// Whether the token allowlist lets `token` through (always, while inactive).
+    fn token_is_accepted(env: &Env, token: &Address) -> bool {
+        let active: bool = env
+            .storage()
+            .instance()
+            .get(&DataKey::TokenAllowlistActive)
+            .unwrap_or(false);
+        !active
+            || env
+                .storage()
+                .instance()
+                .get(&DataKey::AllowedToken(token.clone()))
+                .unwrap_or(false)
+    }
+
     fn validate_dispute_contract(
         env: &Env,
         admin: &Address,
@@ -1013,6 +1910,53 @@ impl EscrowContract {
         Ok(())
     }
 
+    fn record_refund(env: &Env, escrow_id: u64, index: u32, amount: i128) {
+        let key = DataKey::MilestoneRefund(escrow_id, index);
+        env.storage().persistent().set(&key, &amount);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    fn record_refunds(env: &Env, escrow_id: u64, refunded: &Vec<(u32, i128)>) {
+        for (index, amount) in refunded.iter() {
+            if amount > 0 {
+                Self::record_refund(env, escrow_id, index, amount);
+            }
+        }
+    }
+
+    /// Mark every unreleased milestone as settled (fully released) and return
+    /// the `(index, refunded_amount)` pairs for the milestones that were
+    /// settled by this refund, so callers can emit per-milestone events.
+    ///
+    /// Mirrors `reclaim_milestone`: the milestone's `released_amount` is set to
+    /// its full `amount` and `released` is set to `true`, so the remainder can
+    /// neither be released to the freelancer nor reclaimed a second time.
+    fn settle_refunded_milestones(
+        escrow: &mut EscrowData,
+    ) -> Result<Vec<(u32, i128)>, EscrowError> {
+        let mut refunded: Vec<(u32, i128)> = Vec::new(escrow.milestones.env());
+        for i in 0..escrow.milestones.len() {
+            let mut m = escrow
+                .milestones
+                .get(i)
+                .ok_or(EscrowError::MilestoneIndexOutOfBounds)?;
+            if m.released {
+                continue;
+            }
+            let remainder = m
+                .amount
+                .checked_sub(m.released_amount)
+                .ok_or(EscrowError::Overflow)?;
+            m.released_amount = m.amount;
+            m.released = true;
+            escrow.milestones.set(i, m);
+            refunded.push_back((i, remainder));
+        }
+        Ok(refunded)
+    }
+
     /// Sum of amounts still unpaid across all milestones (funds still held).
     fn remaining(escrow: &EscrowData) -> Result<i128, EscrowError> {
         let mut total: i128 = 0;
@@ -1026,10 +1970,100 @@ impl EscrowContract {
         Ok(total)
     }
 
+    fn load_active_count(env: &Env, address: &Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ActiveDisputeCount(address.clone()))
+            .unwrap_or(0)
+    }
+
+    fn set_active_count(env: &Env, address: &Address, count: u32) -> Result<(), EscrowError> {
+        let key = DataKey::ActiveDisputeCount(address.clone());
+        if count == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &count);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        }
+        Ok(())
+    }
+
+    fn release_active_count(env: &Env, address: &Address) {
+        let current = Self::load_active_count(env, address);
+        let next = current.saturating_sub(1);
+        let key = DataKey::ActiveDisputeCount(address.clone());
+        if next == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &next);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        }
+    }
+
+    fn store_dispute_bond(env: &Env, escrow_id: u64, initiator: &Address, bond: i128) {
+        let initiator_key = DataKey::DisputeInitiator(escrow_id);
+        env.storage().persistent().set(&initiator_key, initiator);
+        env.storage()
+            .persistent()
+            .extend_ttl(&initiator_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        let bond_key = DataKey::DisputeBond(escrow_id);
+        env.storage().persistent().set(&bond_key, &bond);
+        env.storage()
+            .persistent()
+            .extend_ttl(&bond_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    fn load_dispute_bond(env: &Env, escrow_id: u64) -> i128 {
+        let key = DataKey::DisputeBond(escrow_id);
+        let bond: Option<i128> = env.storage().persistent().get(&key);
+        if bond.is_some() {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        }
+        bond.unwrap_or(0)
+    }
+
+    /// Remove and return the initiator/bond for an escrow leaving `Disputed`.
+    fn take_dispute_bond(env: &Env, escrow_id: u64) -> (Address, i128) {
+        let bond = Self::load_dispute_bond(env, escrow_id);
+        let initiator_key = DataKey::DisputeInitiator(escrow_id);
+        let initiator: Option<Address> = env.storage().persistent().get(&initiator_key);
+        env.storage().persistent().remove(&initiator_key);
+        let bond_key = DataKey::DisputeBond(escrow_id);
+        env.storage().persistent().remove(&bond_key);
+        // Instances initialized before this feature have no stored initiator;
+        // fall back to the client (historically the default dispute opener).
+        let escrow: Option<EscrowData> =
+            env.storage().persistent().get(&DataKey::Escrow(escrow_id));
+        let fallback = escrow
+            .map(|e| e.client)
+            .unwrap_or_else(|| env.current_contract_address());
+        (initiator.unwrap_or(fallback), bond)
+    }
+
     /// Read `DataKey::DisputeDeadline(id)`, refreshing its TTL when present.
     ///
     /// `extend_ttl` is skipped for missing entries instead of being called
     /// blindly, so callers may read before a dispute is ever opened.
+    /// A milestone deadline is either `0` ("no deadline", refundable through
+    /// `reclaim_expired`) or a time in `(now, expiry]`, so that it can become
+    /// overdue while the escrow is still running (#466).
+    fn validate_milestone_deadline(
+        now: u64,
+        expiry: u64,
+        deadline: u64,
+    ) -> Result<(), EscrowError> {
+        if deadline != 0 && (deadline <= now || deadline > expiry) {
+            return Err(EscrowError::InvalidMilestoneDeadline);
+        }
+        Ok(())
+    }
+
     fn load_dispute_deadline(env: &Env, id: u64) -> Option<u64> {
         let key = DataKey::DisputeDeadline(id);
         let deadline: Option<u64> = env.storage().persistent().get(&key);
@@ -1113,3 +2147,15 @@ pub fn validate_resolution_split(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod hardening_test;
+
+#[cfg(test)]
+mod token_allowlist_test;
+
+#[cfg(test)]
+mod code_upgrade_test;
+
+#[cfg(test)]
+mod admin_events_test;

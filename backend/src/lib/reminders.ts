@@ -9,12 +9,11 @@
  * Prisma or the current time itself — so the classification and ordering are
  * unit-testable without a database (the same approach as `authNonce.ts`).
  *
- * Email: the acceptance criterion is "surfaced in-app, and by email where that is
- * implemented". Email is **not** implemented in this platform — the `User` model
- * stores no email address, so there is nobody to send to — and inventing one
- * would be a larger change than this issue. This module is the single place that
- * would gain a mailer: every reminder it produces names the job, the milestone
- * and the deadline, and is already addressed to a Stellar address.
+ * Delivery: this module only classifies. The scheduled sweep in
+ * `reminderJob.ts` feeds it open jobs, records one notification per milestone,
+ * kind and recipient, and sends email to users with a verified address who
+ * opted in (`notifyOnReminder`). `GET /api/users/:address/reminders` serves the
+ * same classification live.
  */
 
 /** How a deadline reads right now. */

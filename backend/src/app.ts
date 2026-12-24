@@ -1,7 +1,7 @@
 import express, { type RequestHandler } from "express";
 import helmet from "helmet";
 import cors from "cors";
-import rateLimit from "express-rate-limit";
+import rateLimit, { MemoryStore } from "express-rate-limit";
 import swaggerUi from "swagger-ui-express";
 import { randomUUID } from "node:crypto";
 
@@ -12,10 +12,13 @@ import { isAllowedOrigin, parseList } from "./lib/access";
 import { jsonReplacer } from "./lib/json";
 import { sendCachedJson } from "./lib/cache";
 import { checkSorobanRpcHealth } from "./lib/soroban";
+import { evaluateContractFreshness } from "./lib/contractFreshness";
+import { checkContractFreshnessAlert } from "./lib/alerts";
 import { requireJsonContentType } from "./middleware/contentType";
 import { errorHandler } from "./middleware/errorHandler";
 import { notFoundHandler } from "./middleware/notFound";
 import { createAuthRateLimiter } from "./middleware/rateLimit";
+import { logger } from "./lib/logger";
 import { createRedisClient, RedisStore } from "./lib/redisRateLimiter";
 import { usersRouter } from "./routes/users";
 import { jobsRouter } from "./routes/jobs";
@@ -26,11 +29,20 @@ import { notificationsRouter } from "./routes/notifications";
 import { milestonesRouter } from "./routes/milestones";
 import { webhooksRouter } from "./routes/webhooks";
 import { adminIndexerRouter } from "./routes/adminIndexer";
+import { adminArchiveRouter } from "./routes/adminArchive";
 import { messagesRouter } from "./routes/messages";
+import { configureMessageBus } from "./lib/messageBus";
+import { configureStreamTicketStore } from "./lib/streamTickets";
+import { redactSensitiveUrl } from "./lib/logRedaction";
+import { telemetryRouter } from "./routes/telemetry";
 import { tracingMiddleware } from "./lib/tracing";
 import { metricsMiddleware } from "./lib/metrics";
 import { metricsRouter } from "./routes/metrics";
 import { runWithContext } from "./lib/logger";
+
+// Shared in-memory fallback store: limiter counters are shared by every app
+// instance in the same process (mirrors the Redis store across replicas).
+const sharedMemoryAuthStore = new MemoryStore();
 
 /**
  * Correlation ID middleware.
@@ -57,8 +69,13 @@ export function correlationIdMiddleware(): RequestHandler {
 /**
  * Access logging (issue #27 and #377).
  *
- * Emit one structured JSON line per request with timestamp, log level,
- * correlationId, method, path, status, and duration.
+ * `path` is `originalUrl` (query string included) rather than `req.url`, because
+ * the router rewrites `req.url` before `finish` fires and the query is often the
+ * interesting part of a report. Every URL field is passed through
+ * `redactSensitiveUrl` so bearer credentials carried in query parameters (SSE
+ * stream tokens, metrics tokens, verification links) never reach the logs
+ * (issue #489). `durationMs` is wall-clock from the first byte in to the
+ * response's `finish`, so it covers time spent in every handler.
  */
 export function requestLogger(): RequestHandler {
   return (req, res, next) => {
@@ -78,19 +95,15 @@ export function requestLogger(): RequestHandler {
     res.on("finish", () => {
       const durationMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
       const traceId = res.locals?.traceId || (req as unknown as { traceId?: string })?.traceId;
-      console.log(
-        JSON.stringify({
-          timestamp: new Date().toISOString(),
-          level: "info",
-          event: "http_request",
-          correlationId,
-          ...(traceId ? { traceId } : {}),
-          method: req.method,
-          path: req.originalUrl,
-          status: res.statusCode,
-          durationMs: Number(durationMs.toFixed(3)),
-        }),
-      );
+      logger.info({
+        level: "info",
+        event: "http_request",
+        ...(traceId ? { traceId } : {}),
+        method: req.method,
+        path: redactSensitiveUrl(req.originalUrl),
+        status: res.statusCode,
+        durationMs: Number(durationMs.toFixed(3)),
+      });
     });
 
     runWithContext({ correlationId }, () => next());
@@ -110,17 +123,6 @@ export async function createApp() {
 
   if (config.TRUST_PROXY > 0) {
     app.set("trust proxy", config.TRUST_PROXY);
-  }
-
-  // OpenAPI description + explorer (issue #61). Mounted ahead of helmet because
-  // the bundled Swagger UI bootstraps itself with an inline script, which
-  // helmet's default Content-Security-Policy would block. The routes are only
-  // registered outside production, so a deployed instance exposes neither.
-  if (docsEnabled) {
-    app.get("/api/docs/openapi.json", (req, res) => {
-      sendCachedJson(req, res, openApiDocument);
-    });
-    app.use("/api/docs", swaggerUi.serve, swaggerUi.setup(openApiDocument));
   }
 
   app.use(helmet());
@@ -157,14 +159,39 @@ export async function createApp() {
         socketReconnectIntervalMs: config.REDIS_SOCKET_RECONNECT_INTERVAL_MS,
       });
       redisStore = new RedisStore({ client });
+      configureStreamTicketStore(client);
+      try {
+        const { client: subscriber } = await createRedisClient(config.REDIS_URL, {
+          socketTimeoutMs: config.REDIS_SOCKET_TIMEOUT_MS,
+          socketReconnectIntervalMs: config.REDIS_SOCKET_RECONNECT_INTERVAL_MS,
+        });
+        configureMessageBus(client, subscriber);
+        console.log("[App] Redis SSE ticket store and pub/sub initialized");
+      } catch (err) {
+        configureMessageBus(client);
+        console.error("[App] Redis SSE pub/sub failed, using local fan-out:", err);
+      }
       console.log("[App] Redis rate limiter initialized");
     } else {
-      console.log("[App] Using in-memory rate limiter (REDIS_URL not set)");
+      if (config.NODE_ENV === "production") {
+        console.error(
+          "[App] REDIS_URL is not set in production: rate limiters will use per-replica in-memory counters and will not be shared across replicas (issue #487)",
+        );
+      } else {
+        console.log("[App] Using in-memory rate limiter (REDIS_URL not set)");
+      }
     }
   } catch (err) {
-    console.error("[App] Failed to initialize Redis, falling back to in-memory:", err);
+    console.error(
+      "[App] Failed to initialize Redis, falling back to per-replica in-memory rate limiting (limits will not be shared across replicas):",
+      err,
+    );
     // Continue with in-memory limiter as fallback
   }
+
+  // When Redis is not configured, auth limiters still share one explicit store
+  // so their counters are consistent across limiter instances.
+  const sharedAuthStore = redisStore ?? sharedMemoryAuthStore;
 
   // Global rate limiter: 100 requests per 60s per IP (issue #262: standard RateLimit-* headers)
   app.use(
@@ -173,7 +200,7 @@ export async function createApp() {
       max: 100,
       standardHeaders: true,
       legacyHeaders: false,
-      store: redisStore,
+      store: sharedAuthStore,
     }),
   );
 
@@ -182,18 +209,45 @@ export async function createApp() {
   // attacker scripts signature attempts, so 100/min/IP was far too loose. One
   // limiter per route means the two counters are independent: exhausting the
   // challenge budget cannot block the auth call that completes the flow.
+  //
+  // Both limiters MUST share the same Redis store (issue #487). Without it,
+  // express-rate-limit falls back to its in-memory store, so the effective
+  // limit multiplies by the replica count and resets on every restart.
+  //
+  // Fail-safe behaviour when Redis is unavailable: if REDIS_URL is configured
+  // but the connection cannot be established, `redisStore` stays undefined and
+  // the limiters fall back to the in-memory store (the app still starts, but
+  // throttling is per-replica until Redis recovers). In production a missing
+  // REDIS_URL is logged loudly; operators should treat that as a
+  // misconfiguration because limits will not be shared across replicas.
   const authLimit = {
     windowMs: config.AUTH_RATE_LIMIT_WINDOW_MS,
     max: config.AUTH_RATE_LIMIT_MAX,
-    store: redisStore,
+    store: sharedAuthStore,
+    prefix: "auth-verify",
   };
-  app.use("/api/users/challenge", createAuthRateLimiter({
-    windowMs: 60_000,
-    max: Math.min(10, config.AUTH_RATE_LIMIT_MAX),
-  }));
+  app.use(
+    "/api/users/challenge",
+    createAuthRateLimiter({
+      windowMs: 60_000,
+      max: Math.min(10, config.AUTH_RATE_LIMIT_MAX),
+      store: sharedAuthStore,
+      prefix: "auth-challenge",
+    }),
+  );
   app.use("/api/users/auth", createAuthRateLimiter(authLimit));
 
-  const handleHealth = async (_req: express.Request, res: express.Response) => {
+  // OpenAPI description + explorer (issue #61, #542). Mounted after helmet
+  // and rate limiting so security and RateLimit-* headers apply.
+  if (docsEnabled) {
+    app.get("/api/docs/openapi.json", (req, res) => {
+      sendCachedJson(req, res, openApiDocument);
+    });
+    app.use("/api/docs", swaggerUi.serve, swaggerUi.setup(openApiDocument));
+  }
+
+  const handleHealth = async (req: express.Request, res: express.Response) => {
+    const isReadinessProbe = req.path === "/ready";
     const dbOk = await checkDbHealth();
     const indexerOk = await checkIndexerHealth();
     const rpcOk = await checkSorobanRpcHealth();
@@ -206,6 +260,45 @@ export async function createApp() {
     });
     const replicationStatus = replication.configured ? { replication } : {};
 
+    const contractsReport = await evaluateContractFreshness({
+      ESCROW_CONTRACT_ID: config.ESCROW_CONTRACT_ID,
+      DISPUTE_CONTRACT_ID: config.DISPUTE_CONTRACT_ID,
+      REPUTATION_CONTRACT_ID: config.REPUTATION_CONTRACT_ID,
+      USDC_CONTRACT_ID: config.USDC_CONTRACT_ID,
+      XLM_CONTRACT_ID: config.XLM_CONTRACT_ID,
+      ARBITRATOR_ADDRESSES: config.ARBITRATOR_ADDRESSES,
+      DEFAULT_ASSET: config.DEFAULT_ASSET,
+    });
+    if (contractsReport.configured) {
+      void checkContractFreshnessAlert(contractsReport);
+    }
+    const contractsStatus = contractsReport.configured
+      ? {
+          contracts: {
+            healthy: contractsReport.healthy,
+            idStatus: contractsReport.idFreshness.status,
+            syncStatus: contractsReport.configSync.status,
+            overrideActive: config.ALLOW_STALE_CONTRACTS,
+            checkedAt: contractsReport.checkedAt,
+            ...(contractsReport.idFreshness.status === "stale"
+              ? {
+                  mismatches: contractsReport.idFreshness.mismatches,
+                  missing: contractsReport.idFreshness.missing,
+                }
+              : {}),
+            ...(contractsReport.configSync.status === "drifted"
+              ? { configMismatches: contractsReport.configSync.mismatches }
+              : {}),
+            ...(contractsReport.configSync.status === "unverifiable"
+              ? {
+                  reason: contractsReport.configSync.reason,
+                  cause: contractsReport.configSync.cause,
+                }
+              : {}),
+          },
+        }
+      : {};
+
     if (!dbOk || !indexerOk) {
       return res.status(503).json({
         status: "unhealthy",
@@ -213,6 +306,7 @@ export async function createApp() {
         indexer: indexerOk,
         rpc: rpcOk,
         ...replicationStatus,
+        ...contractsStatus,
       });
     }
 
@@ -223,6 +317,7 @@ export async function createApp() {
         indexer: indexerOk,
         rpc: false,
         ...replicationStatus,
+        ...contractsStatus,
       });
     }
 
@@ -235,11 +330,41 @@ export async function createApp() {
         indexer: indexerOk,
         rpc: rpcOk,
         ...replicationStatus,
+        ...contractsStatus,
         message: replication.connected
           ? `Read replica lag ${replication.lagSeconds ?? "unknown"}s exceeds ${replication.thresholdSeconds}s threshold`
           : `Read replica is unreachable${replication.error ? `: ${replication.error}` : ""}`,
       });
     }
+
+    // Contract freshness / on-chain config drift (#541):
+    // Readiness (/ready) fails closed in production unless ALLOW_STALE_CONTRACTS=true.
+    // Liveness (/health) and non-production probes report degraded with diagnostics.
+    if (contractsReport.configured && !contractsReport.healthy) {
+      const failClosed =
+        isReadinessProbe && config.NODE_ENV === "production" && !config.ALLOW_STALE_CONTRACTS;
+      return res.status(failClosed ? 503 : 200).json({
+        status: "degraded",
+        db: dbOk,
+        indexer: indexerOk,
+        rpc: rpcOk,
+        ...replicationStatus,
+        ...contractsStatus,
+        message:
+          contractsReport.idFreshness.status === "stale"
+            ? "Configured contract IDs do not match deployment manifest"
+            : contractsReport.configSync.status === "drifted"
+              ? "On-chain contract configuration drifted from expected settings"
+              : `On-chain contract configuration could not be verified: ${
+                  contractsReport.configSync.status === "unverifiable"
+                    ? contractsReport.configSync.reason
+                    : "unknown"
+                }`,
+      });
+    }
+
+    const reconciliation = await getHealthReconciliation();
+    const reconciliationStatus = reconciliation.status === "never_run" ? {} : { reconciliation };
 
     // Also check indexer staleness: if cursor hasn't advanced recently,
     // return degraded status even if indexer is running
@@ -251,7 +376,30 @@ export async function createApp() {
         indexer: false,
         rpc: true,
         ...replicationStatus,
+        ...contractsStatus,
+        ...reconciliationStatus,
         message: "Indexer has not advanced recently",
+      });
+    }
+
+    if (
+      reconciliationStatus.reconciliation &&
+      (reconciliation.status === "degraded" || reconciliation.status === "stale")
+    ) {
+      return res.status(200).json({
+        status: "degraded",
+        db: true,
+        indexer: true,
+        rpc: true,
+        ...replicationStatus,
+        ...contractsStatus,
+        ...reconciliationStatus,
+        message:
+          reconciliation.lastStatus === "FAILED"
+            ? "Reconciliation last run failed"
+            : reconciliation.status === "stale"
+              ? "Reconciliation has not run recently"
+              : `Reconciliation reported ${reconciliation.mismatchCount} mismatch(es)`,
       });
     }
 
@@ -261,6 +409,8 @@ export async function createApp() {
       indexer: true,
       rpc: true,
       ...replicationStatus,
+      ...contractsStatus,
+      ...reconciliationStatus,
     });
   };
 
@@ -277,7 +427,9 @@ export async function createApp() {
   app.use("/api/notifications", notificationsRouter);
   app.use("/api/webhooks", webhooksRouter);
   app.use("/api/admin/indexer", adminIndexerRouter);
+  app.use("/api/admin/archive", adminArchiveRouter);
   app.use("/api/messages", messagesRouter);
+  app.use("/api/telemetry", telemetryRouter);
 
   // Unmatched paths fall through to Express's built-in final handler, which
   // answers HTML — unlike every route above. Answer them as JSON instead.
@@ -306,6 +458,15 @@ async function checkIndexerStaleness(): Promise<boolean> {
   } catch {
     // If we can't read the cursor, assume stale (conservative)
     return true;
+  }
+}
+
+async function getHealthReconciliation() {
+  try {
+    const { getReconciliationStatus } = await import("./lib/reconciliation");
+    return await getReconciliationStatus();
+  } catch {
+    return { status: "never_run" } as any;
   }
 }
 

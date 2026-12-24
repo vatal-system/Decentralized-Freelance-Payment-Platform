@@ -12,6 +12,7 @@ import {
   notifyEscrowRefunded,
   notifyProposalSubmitted,
   notifyJobAssigned,
+  notifyJobCancelled,
   shortAddress,
   maskAddresses,
   NotificationJob,
@@ -361,6 +362,67 @@ describe("Email Notifications System (Issue #67)", () => {
     });
   });
 
+  describe("notifyJobCancelled (Issue #443)", () => {
+    it("emails pending applicants who opted in to cancellation notices", async () => {
+      const job: NotificationJob = {
+        id: "job_cancel",
+        title: "Job with address GBPLJHDI6RPLS4EEJJTM7EVEV3UNTXLFAACWA63QSTHGLWH5RO3LQ75B",
+        client: {
+          stellarAddress: "GCLIENT",
+          email: "client@example.com",
+          notifyOnCancellation: true,
+        },
+      };
+      const applicants: NotificationUser[] = [
+        {
+          stellarAddress: "GFREELANCER1",
+          email: "one@example.com",
+          notifyOnCancellation: true,
+        },
+        {
+          stellarAddress: "GFREELANCER2",
+          email: "two@example.com",
+          notifyOnCancellation: false,
+        },
+        {
+          stellarAddress: "GFREELANCER3",
+          email: "three@example.com",
+        },
+      ];
+
+      await notifyJobCancelled(job, applicants, { reason: "No longer needed" });
+
+      expect(testProvider.sent).toHaveLength(1);
+      expect(testProvider.sent[0].to).toBe("one@example.com");
+      expect(testProvider.sent[0].subject).toContain("Job Cancelled");
+      expect(testProvider.sent[0].text).toContain("Your pending proposal was withdrawn");
+      expect(testProvider.sent[0].text).toContain("No longer needed");
+      // Address fragments in the title are masked.
+      expect(testProvider.sent[0].subject).not.toContain(
+        "GBPLJHDI6RPLS4EEJJTM7EVEV3UNTXLFAACWA63QSTHGLWH5RO3LQ75B",
+      );
+      expect(testProvider.sent[0].subject).toContain("GBPLJ...Q75B");
+    });
+
+    it("accepts a single applicant and does nothing without an opt-in", async () => {
+      const job: NotificationJob = { id: "job_cancel", title: "Logo Refresh" };
+      await notifyJobCancelled(job, {
+        stellarAddress: "GFREELANCER1",
+        email: "one@example.com",
+        notifyOnCancellation: false,
+      });
+      expect(testProvider.sent).toHaveLength(0);
+
+      await notifyJobCancelled(job, {
+        stellarAddress: "GFREELANCER1",
+        email: "one@example.com",
+        notifyOnCancellation: true,
+      });
+      expect(testProvider.sent).toHaveLength(1);
+      expect(testProvider.sent[0].to).toBe("one@example.com");
+    });
+  });
+
   describe("SmtpEmailProvider (Issue #247)", () => {
     it("dispatches emails via SMTP transporter when configured", async () => {
       const sendMailMock = vi.fn().mockResolvedValue({ messageId: "msg-123" });
@@ -465,6 +527,7 @@ describe("Email Notifications System (Issue #67)", () => {
         stellarAddress: "GFREELANCER",
         email: "freelancer@example.com",
         notifyOnAssignment: true,
+        notifyOnCancellation: true,
       };
 
       const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -477,8 +540,9 @@ describe("Email Notifications System (Issue #67)", () => {
         notifyProposalSubmitted(job, { proposedRate: "100" }, freelancer),
       ).resolves.not.toThrow();
       await expect(notifyJobAssigned(job, freelancer)).resolves.not.toThrow();
+      await expect(notifyJobCancelled(job, freelancer)).resolves.not.toThrow();
 
-      expect(errSpy).toHaveBeenCalledTimes(5);
+      expect(errSpy).toHaveBeenCalledTimes(6);
       errSpy.mockRestore();
     });
   });
